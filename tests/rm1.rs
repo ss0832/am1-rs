@@ -24,27 +24,8 @@ const MOPAC_CO_BOND_ANGSTROM: f64 = 1.173109199;
 /// Also from the final (optimized) result, not the input geometry.
 const MOPAC_IONIZATION_EV: f64 = 12.913991;
 
-/// Heat-of-formation agreement to expect against **MOPAC 22**.
-///
-/// Not zero, and not because of RM1. MOPAC carries two sets of physical constants
-/// (`src/.../conref_C`): the modern CODATA values, and the historical MOPAC7 ones
-/// — `a0 = 0.529167`, `1 au = 27.21 eV`, `1 eV = 23.061 kcal/mol`. This crate deliberately
-/// uses the historical set, because the AM1 parameters and the derived rho terms were fitted
-/// against it (see `src/constants.rs`); modern MOPAC defaults to CODATA.
-///
-/// The resulting offset is a property of the crate, not of any one parameter table, which is
-/// exactly what the measurements show — on this same CO2 case, against MOPAC's own reference
-/// outputs:
-///
-/// ```text
-///     AM1 optimized   -79.828954  vs MOPAC -79.86140   delta +0.0325 kcal/mol
-///     RM1 optimized   -81.519150  vs MOPAC -81.55398   delta +0.0348 kcal/mol
-/// ```
-///
-/// Same size, same sign, two different parameter sets. So this tolerance is a bound on a
-/// known systematic, not slack hiding a transcription error — a mis-parsed column would move
-/// the answer by whole kcal/mol, not by three hundredths.
-const HOF_TOLERANCE_KCAL: f64 = 0.06;
+/// Heat-of-formation agreement to expect against MOPAC, kcal/mol.
+const HOF_TOLERANCE_KCAL: f64 = 1.0e-3;
 
 fn co2(bond: f64) -> Molecule {
     Molecule::from_xyz_str(
@@ -152,7 +133,7 @@ fn rm1_co2_optimizes_to_the_mopac_minimum() {
         "optimized RM1 heat of formation off by {d:.5} kcal/mol"
     );
 
-    let bohr_to_ang = 0.529167_f64;
+    let bohr_to_ang = am1_rs::constants::BOHR_TO_ANGSTROM;
     let bond =
         (opt.molecule.atoms[1].position - opt.molecule.atoms[0].position).norm() * bohr_to_ang;
     let db = bond - MOPAC_CO_BOND_ANGSTROM;

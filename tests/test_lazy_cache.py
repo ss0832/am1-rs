@@ -18,6 +18,7 @@ import pytest
 ase = pytest.importorskip("ase")
 from ase import Atoms  # noqa: E402
 
+from am1_rs import native  # noqa: E402
 from am1_rs.ase import AM1  # noqa: E402
 
 WATER = [(0.0, 0.0, 0.0), (0.9584, 0.0, 0.0), (-0.2400, 0.9278, 0.0)]
@@ -67,13 +68,22 @@ def test_a_geometry_change_invalidates_the_lazy_cache(call):
     )
 
 
-def test_the_same_geometry_is_a_cache_hit():
+def test_the_same_geometry_is_a_cache_hit(monkeypatch):
     """The other half: it must still be a cache, or the fix is just "never cache"."""
+    solves = []
+    vibrations = native.vibrations
+    monkeypatch.setattr(
+        native, "vibrations", lambda **k: solves.append(1) or vibrations(**k)
+    )
     calc = AM1()
     atoms = water_atoms()
     one = calc.get_ir_spectrum(atoms)
-    two = calc.get_ir_spectrum(atoms)
-    assert one is two, "asking twice at the same geometry should not re-solve"
+    first = one["frequencies_cm"][0]
+    # The caller's copy is the caller's.
+    one["frequencies_cm"][0] = 0.0
+    assert calc.get_ir_spectrum(atoms)["frequencies_cm"][0] == first
+    assert calc.get_hessian(atoms).shape == (9, 9)
+    assert len(solves) == 1
 
 
 def test_an_atoms_info_override_invalidates_the_lazy_cache():
@@ -120,7 +130,7 @@ def test_the_hessian_family_shares_one_cphf_solve():
     apt = calc.get_dipole_derivatives(atoms)
 
     # One entry in the cache for the whole group, not four.
-    vibrational = [k for k in calc._extra_cache if k.startswith("vibrational")]
+    vibrational = [k for k in calc._extra_cache if k[0] == "vibrational"]
     assert len(vibrational) == 1, f"expected one shared solve, got {vibrational}"
 
     # And the pieces agree with each other, which they must if they came from one solve.

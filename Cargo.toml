@@ -1,20 +1,19 @@
 [package]
 name = "am1-rs"
-version = "0.2.3"
+version = "1.0.0"
 edition = "2021"
-# The MSRV is checked in CI. It is set by `let`-else and the 2021 edition, not by anything
-# exotic; raising it should be a deliberate decision, not a side effect of an edit.
-rust-version = "1.75"
+# Set by the dependencies: the highest `rust-version` in the locked graph. Raising it should be a
+# deliberate decision, not a side effect of an edit.
+rust-version = "1.85"
 license = "GPL-3.0-or-later"
 authors = ["ss0832"]
 description = "Rust-native AM1-family semiempirical NDDO methods (AM1, RM1): heats of formation, Mulliken and AM1-BCC charges, analytic gradients, CPHF Hessians, infrared spectra, external electric fields, Molden wavefunction output, periodic boundary conditions with k-points, analytic stress and DFPT phonons, and L-BFGS optimization, with Rust, Python-native and ASE APIs."
 repository = "https://github.com/ss0832/am1-rs"
-homepage = "https://github.com/ss0832/am1-rs"
 documentation = "https://docs.rs/am1-rs"
 readme = "README.md"
 keywords = ["chemistry", "semiempirical", "quantum", "am1", "nddo"]
 categories = ["science", "simulation"]
-exclude = ["/.github", "/tools", "/examples/*.png", "*.zip"]
+exclude = ["/.github", "/examples/*.png", "*.zip"]
 autobins = false
 
 [package.metadata.docs.rs]
@@ -31,6 +30,10 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "am1_rs_cli"
 path = "src/bin/am1_rs.rs"
+
+[lints.rust]
+# `src/proofs.rs` is for `cargo kani` alone, which sets this.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [profile.release]
 # Maximum-optimization shipping profile. Fat LTO + a single codegen unit + opt-level 3 give
@@ -50,7 +53,7 @@ rayon = "1.10"
 # here is not cosmetic: it sets how far the periodic Ewald result can be independent of the
 # splitting parameter, which is the acceptance test for that code.
 libm = "0.2"
-pyo3 = { version = "0.23.5", optional = true, features = ["abi3-py311"] }
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py311"] }
 
 [features]
 default = []

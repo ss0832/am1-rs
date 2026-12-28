@@ -30,7 +30,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{pbc_hessian, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Live bytes, and the high-water mark.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -151,7 +151,12 @@ fn the_response_does_not_hold_a_density_per_perturbation() {
         .iter()
         .map(|a| if a.z == 1 { 1 } else { 4 })
         .sum();
-    let n_t = molecule.cell.unwrap().image_offsets(cutoff).len();
+    // The calculation extends a cutoff too short for the structure, so count what it kept.
+    let n_t = am1_rs::pbc::run_pbc_scf(&molecule, &params, &options)
+        .unwrap()
+        .density
+        .translations
+        .len();
     let one_density = n_t * nao * nao * std::mem::size_of::<f64>();
     let old_shape = 3 * ndof * one_density;
 

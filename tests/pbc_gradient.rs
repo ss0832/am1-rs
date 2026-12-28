@@ -14,7 +14,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{pbc_energy_and_gradient, run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn options(kmesh: KMesh) -> PbcOptions {
     PbcOptions {
@@ -217,11 +217,11 @@ fn a_non_periodic_direction_carries_no_stress() {
     let (_scf, grad) = pbc_energy_and_gradient(&chain, &params, &options(KMesh::Gamma)).unwrap();
     // Only the x axis is periodic, so every component touching y or z must vanish.
     for alpha in 0..3 {
-        for beta in 0..3 {
+        for (beta, column) in grad.stress.col.iter().enumerate() {
             if alpha == 0 && beta == 0 {
                 continue;
             }
-            let v = component(&grad.stress.col[beta], alpha);
+            let v = component(column, alpha);
             assert!(
                 v.abs() < 1.0e-14,
                 "stress ({alpha},{beta}) = {v} on a chain periodic only along x"

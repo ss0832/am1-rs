@@ -29,7 +29,7 @@ use am1_rs::pbc::phonon::{build_supercell, q_path, ForceConstants};
 use am1_rs::pbc::KPoint;
 use am1_rs::{vibrational_analysis, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 /// AM1's own H₂ bond length, 0.6766 Å — measured, not the experimental 0.741 Å.
 ///
 /// Using the experimental value instead puts the molecule well up the repulsive wall (AM1 gives
@@ -414,4 +414,53 @@ fn the_mode_vectors_come_back_in_both_conventions() {
             "1/sqrt(m) must shrink the vector; hydrogen is above 1 amu"
         );
     }
+}
+
+/// Two cells with an odd electron each make a closed shell, and that was computed: 2.9 eV per cell above
+/// the radicals, with frequencies that belong to neither.
+#[test]
+fn what_has_no_phonons_from_a_supercell_is_refused() {
+    let params = Am1Parameters::standard().unwrap();
+    let atom = |z, x: f64, y: f64| Atom {
+        z,
+        position: Vec3::new(x, y, 0.0) * ANG,
+    };
+    let methyl = |periodic| {
+        let cell = Lattice::from_vectors(
+            Vec3::new(8.0, 0.0, 0.0) * ANG,
+            Vec3::new(0.0, 20.0, 0.0) * ANG,
+            Vec3::new(0.0, 0.0, 20.0) * ANG,
+            periodic,
+        );
+        Molecule::new(vec![
+            atom(6, 0.0, 0.0),
+            atom(1, 1.08, 0.0),
+            atom(1, -0.54, 0.935),
+            atom(1, -0.54, -0.935),
+        ])
+        .with_cell(cell.unwrap())
+    };
+    let chain = [true, false, false];
+    let of = |m: &Molecule, charge, cells| {
+        let options = Am1Options {
+            charge,
+            ..Am1Options::default()
+        };
+        ForceConstants::from_supercell(m, &params, &options, cells)
+    };
+    let error = of(&methyl(chain), 0.0, [2, 1, 1]).unwrap_err().to_string();
+    assert!(error.contains("odd number of electrons (7)"), "{error}");
+    let cation = of(&methyl(chain), 1.0, [2, 1, 1]).unwrap();
+    let error = of(&methyl([false; 3]), 1.0, [1; 3])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("periodic direction"), "{error}");
+
+    let q = |fractional| KPoint {
+        fractional,
+        weight: 1.0,
+    };
+    assert!(cation.frequencies(q([0.5, 0.0, 0.0])).is_ok());
+    let error = cation.frequencies(q([0.0, 0.5, 0.0])).unwrap_err();
+    assert!(error.to_string().contains("not periodic"), "{error}");
 }

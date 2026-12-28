@@ -163,14 +163,10 @@ fn invert_spd(m: &Matrix) -> Result<Matrix> {
     let (values, vectors) = crate::linalg::symmetric_eigen(m)?;
     let mut out = Matrix::zeros(n, n);
     for (k, &lambda) in values.iter().enumerate() {
-        // `I + κγ` has every eigenvalue at least 1 in exact arithmetic; a value at or below zero
-        // means `γ` was not the kernel it is supposed to be, and inverting it anyway would hand
-        // the mixer an amplifier. Dropping the direction leaves it unpreconditioned, which is
-        // what the code did before this existed.
-        if lambda <= 1.0e-12 {
-            continue;
-        }
-        let inv = 1.0 / lambda;
+        // `I + κγ` has every eigenvalue at least one where `γ` is the kernel it should be. Where a
+        // truncated lattice sum makes it less, the direction is left as it is. It must not be
+        // dropped: a direction absent from the inverse is one the mixer never updates.
+        let inv = 1.0 / lambda.max(1.0);
         for i in 0..n {
             let vi = vectors[(i, k)];
             if vi == 0.0 {

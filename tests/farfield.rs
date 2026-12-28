@@ -15,7 +15,7 @@ use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
 use am1_rs::math::Vec3;
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// `n` water molecules on a cubic grid at 4.0 Å.
 fn water_cluster(n_waters: usize) -> Molecule {
@@ -77,7 +77,7 @@ fn the_error_falls_as_the_cutoff_grows() {
     );
     eprintln!("      cutoff(Bohr)     energy (eV)        error/atom (eV)     far pairs");
     let mut errors = Vec::new();
-    for cutoff in [10.0_f64, 15.0, 20.0, 30.0, 45.0] {
+    for cutoff in [12.0_f64, 15.0, 20.0, 30.0, 45.0] {
         let r = run_am1(&molecule, &params, &options(Some(cutoff))).unwrap();
         assert!(r.converged, "cutoff {cutoff}: SCF did not converge");
         let far = am1_rs::farfield::FarField::new(&molecule, &params, cutoff)
@@ -207,4 +207,34 @@ fn what_it_buys_in_wall_clock() {
             (fast.total_ev - exact.total_ev).abs() / nat as f64
         );
     }
+}
+
+/// A pair beyond the cutoff is out of the pair list, with its resonance and its exchange. An aniline
+/// with a cutoff of 4 Bohr was 157 kcal/mol too stable, without a word.
+#[test]
+fn a_cutoff_that_would_cut_bonds_is_refused() {
+    let params = Am1Parameters::standard().unwrap();
+    let molecule = water_cluster(2);
+    for cutoff in [4.0, 11.9] {
+        let e = run_am1(&molecule, &params, &options(Some(cutoff))).unwrap_err();
+        assert!(e.to_string().contains("at least 12"), "{e}");
+    }
+    let c = 1.39;
+    let mut atoms = Vec::new();
+    // Two benzene rings in a row, 12 Angstrom from end to end.
+    for x in [0.0, 7.0] {
+        for k in 0..6 {
+            let a = std::f64::consts::FRAC_PI_3 * k as f64;
+            for (z, r) in [(6u8, c), (1, c + 1.1)] {
+                atoms.push(Atom {
+                    z,
+                    position: Vec3::new(x + r * a.cos(), r * a.sin(), 0.0) * ANG,
+                });
+            }
+        }
+    }
+    let pair = Molecule::new(atoms);
+    let at = |cutoff| run_am1(&pair, &params, &options(cutoff)).unwrap().total_ev;
+    let error = at(Some(12.0)) - at(None);
+    assert!(error.abs() < 0.02, "{error}");
 }

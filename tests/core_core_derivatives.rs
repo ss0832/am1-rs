@@ -30,7 +30,7 @@ const PLAIN_ELEMENTS: [u8; 5] = [4, 5, 30, 32, 80];
 
 fn distances_bohr() -> Vec<f64> {
     // 0.7 to 6.0 Angstrom in 0.1 Angstrom steps, expressed in Bohr.
-    let a0 = 0.529167_f64;
+    let a0 = am1_rs::constants::AM1_A0;
     (7..=60).map(|i| (i as f64 * 0.1) / a0).collect()
 }
 
@@ -217,7 +217,7 @@ fn core_core_cartesian_hessian_is_exact() {
                     }
                     w
                 };
-                for a in 0..3 {
+                for (a, row) in ad.h.iter().enumerate() {
                     let col = |hh: f64| -> [f64; 3] {
                         let gp = grad(shifted(d, a, hh));
                         let gm = grad(shifted(d, a, -hh));
@@ -230,7 +230,7 @@ fn core_core_cartesian_hessian_is_exact() {
                     let (c1, c2) = (col(2.0e-3), col(1.0e-3));
                     for b in 0..3 {
                         let fd = (4.0 * c2[b] - c1[b]) / 3.0;
-                        let err = (ad.h[a][b] - fd).abs() / (fd.abs() * 1.0e-8 + 1.0e-7);
+                        let err = (row[b] - fd).abs() / (fd.abs() * 1.0e-8 + 1.0e-7);
                         worst = worst.max(err);
                     }
                 }

@@ -130,6 +130,8 @@ pub fn run_finite_field(
     field: Vec3,
     ff: &FiniteFieldOptions,
 ) -> Result<FiniteFieldResult> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let cell = molecule
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("a finite-field calculation needs a cell".into()))?;
@@ -137,7 +139,7 @@ pub fn run_finite_field(
         return Err(Am1Error::InvalidInput(
             "the Berry-phase finite field is implemented for a three-dimensional cell, matching \
              `pbc::berry`. A slab or a chain has a polarization along its periodic directions \
-             only, which that module does not yet separate out — and a field along a \
+             only, which that module does not separate out -- and a field along a \
              *non-periodic* direction needs none of this machinery: set \
              `PbcOptions::electric_field`."
                 .into(),
@@ -160,13 +162,25 @@ pub fn run_finite_field(
     if options.electric_field.is_some() {
         return Err(Am1Error::InvalidInput(
             "`PbcOptions::electric_field` and the Berry-phase finite field are two treatments of \
-             the same perturbation; pass the field to `run_finite_field` only. The `F·R` form is \
+             the same perturbation; pass the field to `run_finite_field` only. The `F.R` form is \
              for a field orthogonal to every lattice vector, this one for a field along a \
              periodic direction."
                 .into(),
         ));
     }
 
+    if !field.to_array().iter().all(|v| v.is_finite()) {
+        return Err(Am1Error::InvalidInput(format!(
+            "the electric field must be finite, got {field:?}"
+        )));
+    }
+    if !(ff.tol > 0.0 && ff.mixing > 0.0 && ff.mixing <= 1.0 && ff.max_iter > 0) {
+        return Err(Am1Error::InvalidInput(format!(
+            "the finite-field loop needs a positive tol, a mixing above 0 and at most 1, and at \
+             least one iteration; got {}, {} and {}",
+            ff.tol, ff.mixing, ff.max_iter
+        )));
+    }
     let mesh = grid_from(options, &cell, field)?;
     let kpoints = mesh.kpoints();
     // The field operator is **odd** under `k → −k`, so time-reversal folding — which merges the
@@ -180,16 +194,19 @@ pub fn run_finite_field(
 
     let basis = crate::basis::Basis::build(molecule, params)?;
     let nao = basis.nao;
-    let n_occ = occupied_bands(molecule, params, options)?;
+    let n_occ = crate::pbc::berry::occupied_bands(molecule, params, nao, options)?;
 
     // `e^{−ib·τ_μ}` needs each orbital's atom position; `b` differs per direction, so the
     let mut k_terms: Vec<CMatrix> = kpoints.iter().map(|_| CMatrix::zeros(nao)).collect();
     let mut scf = crate::pbc::scf::run_pbc_scf_with_k_terms(molecule, params, &scf_options, None)?;
-    let mut phase = [0.0_f64; 3];
+    // The first pass has no field in it yet, and sets the branch the phase then keeps, so that
+    // the polarization and the enthalpy are continuous in the field.
+    let mut phase: Option<[f64; 3]> = None;
     let mut converged = false;
     let mut iterations = 0usize;
 
     for iter in 0..ff.max_iter {
+        crate::interrupt::check()?;
         iterations = iter + 1;
         scf = crate::pbc::scf::run_pbc_scf_with_k_terms(
             molecule,
@@ -214,6 +231,7 @@ pub fn run_finite_field(
             &scf,
             &kpoints,
             &k_terms,
+            n_occ,
         )?;
 
         let (next, new_phase) = field_operator(
@@ -226,7 +244,12 @@ pub fn run_finite_field(
             n_occ,
             field,
         )?;
-        phase = new_phase;
+        phase = Some(match phase {
+            None => new_phase,
+            Some(last) => {
+                [0, 1, 2].map(|a| crate::pbc::berry::nearest_branch(new_phase[a], last[a]))
+            }
+        });
 
         let mut change = 0.0_f64;
         for (old, new) in k_terms.iter().zip(&next) {
@@ -234,7 +257,11 @@ pub fn run_finite_field(
                 for j in 0..nao {
                     let (ar, ai) = old.get(i, j);
                     let (br, bi) = new.get(i, j);
-                    change = change.max((ar - br).abs()).max((ai - bi).abs());
+                    let d = (ar - br).abs() + (ai - bi).abs();
+                    // `f64::max` would drop a NaN.
+                    if d > change || d.is_nan() {
+                        change = d;
+                    }
                 }
             }
         }
@@ -248,17 +275,20 @@ pub fn run_finite_field(
                 }
             }
         }
+        if change.is_nan() {
+            return Err(Am1Error::ScfDiverged { iterations });
+        }
         if change < ff.tol {
             converged = true;
             break;
         }
     }
-    if !converged {
+    let (true, Some(phase)) = (converged, phase) else {
         return Err(Am1Error::InvalidInput(format!(
             "the finite-field operator did not converge in {} outer iterations",
             ff.max_iter
         )));
-    }
+    };
 
     let volume = cell.volume();
     let mut electronic = Vec3::zero();
@@ -336,20 +366,31 @@ impl Grid {
 fn grid_from(options: &PbcOptions, cell: &Lattice, field: Vec3) -> Result<Grid> {
     if options.kpoints.is_some() {
         return Err(Am1Error::InvalidInput(
-            "the finite field needs a regular Γ-centred grid so that `k ± b` is in the sampled \
+            "the finite field needs a regular Gamma-centred grid so that `k +- b` is in the sampled \
              set; give it `kmesh`, not an explicit `kpoints` list"
                 .into(),
         ));
     }
+    if matches!(
+        options.kmesh,
+        crate::pbc::kpoints::KMesh::MonkhorstPackShifted(_)
+    ) {
+        return Err(Am1Error::InvalidInput(
+            "the finite field needs a Gamma-centred grid; this mesh is shifted".into(),
+        ));
+    }
     let n = options.kmesh.sizes();
-    let recip = cell.reciprocal_vectors_2pi();
+    if n.contains(&0) {
+        return Err(Am1Error::InvalidInput(format!(
+            "a k-point mesh needs at least one point along each direction, got {n:?}"
+        )));
+    }
     for (alpha, size) in n.iter().enumerate() {
         // Only the directions the field actually has a component along need a string. `a_α·𝓔` is
         // the coupling, so a field perpendicular to `a_α` puts no requirement on that axis.
         if field.dot(cell.cell.col[alpha]).abs() < 1.0e-12 * field.norm().max(1.0) {
             continue;
         }
-        let _ = recip;
         if *size < 3 {
             return Err(Am1Error::InvalidInput(format!(
                 "the field has a component along lattice vector {alpha}, which needs at least 3 \
@@ -357,34 +398,7 @@ fn grid_from(options: &PbcOptions, cell: &Lattice, field: Vec3) -> Result<Grid> 
             )));
         }
     }
-    Ok(Grid {
-        n: [n[0].max(1), n[1].max(1), n[2].max(1)],
-    })
-}
-
-/// Doubly occupied bands per cell, or an error when the manifold is not filled.
-fn occupied_bands(
-    molecule: &Molecule,
-    params: &Am1Parameters,
-    options: &PbcOptions,
-) -> Result<usize> {
-    let mut n_elec = -options.charge;
-    for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
-    }
-    let n_occ = (n_elec / 2.0).round() as usize;
-    if (n_elec / 2.0 - n_occ as f64).abs() > 1.0e-9 {
-        return Err(Am1Error::InvalidInput(format!(
-            "a Berry phase needs a filled manifold, and {n_elec} electrons per cell do not fill \
-             an integer number of doubly occupied bands"
-        )));
-    }
-    if n_occ == 0 {
-        return Err(Am1Error::InvalidInput(
-            "no occupied bands: there is no polarization to couple a field to".into(),
-        ));
-    }
-    Ok(n_occ)
+    Ok(Grid { n })
 }
 
 /// Diagonalize `H(k) + ΔH(k)` at every k of the mesh and return the coefficients.
@@ -393,6 +407,7 @@ fn occupied_bands(
 /// [`crate::pbc::berry`] does it — `PbcResult` keeps the real-space density and not the mesh's
 /// coefficients, and one extra diagonalization per k per outer iteration is cheaper than changing
 /// that.
+#[allow(clippy::too_many_arguments)]
 fn coefficients_in_field(
     molecule: &Molecule,
     params: &Am1Parameters,
@@ -401,6 +416,7 @@ fn coefficients_in_field(
     scf: &PbcResult,
     kpoints: &[KPoint],
     k_terms: &[CMatrix],
+    n_occ: usize,
 ) -> Result<Vec<CMatrix>> {
     let cell = molecule
         .cell
@@ -425,10 +441,12 @@ fn coefficients_in_field(
         basis,
         molecule,
         params,
-        crate::pbc::hessian::long_range_delta(molecule, params, &neighbors, options)?.as_ref(),
+        crate::pbc::hessian::long_range_correction(molecule, params, basis, &neighbors, options)?
+            .as_ref(),
     )?;
 
     let nao = basis.nao;
+    let mut edges = crate::pbc::berry::BandEdges::default();
     let mut out = Vec::with_capacity(kpoints.len());
     for (idx, kp) in kpoints.iter().enumerate() {
         let mut hk = fock.bloch_sum(kp);
@@ -441,12 +459,14 @@ fn coefficients_in_field(
             }
         }
         let eig = hermitian_eigen(&hk)?;
+        edges.include(&eig.values, n_occ);
         out.push(CMatrix {
             n: nao,
             re: eig.vectors_re,
             im: eig.vectors_im,
         });
     }
+    edges.require_gap()?;
     Ok(out)
 }
 
@@ -479,8 +499,7 @@ fn field_operator(
 
         // Every string along `alpha`: the two transverse indices label them.
         let (beta, gamma) = ((alpha + 1) % 3, (alpha + 2) % 3);
-        let mut total_phase = 0.0;
-        let mut n_strings = 0usize;
+        let mut phases = Vec::with_capacity(grid.n[beta] * grid.n[gamma]);
         for ib in 0..grid.n[beta] {
             for ig in 0..grid.n[gamma] {
                 let mut idx = [0usize; 3];
@@ -514,8 +533,7 @@ fn field_operator(
                     }
                     links.push(s);
                 }
-                total_phase += product[1].atan2(product[0]) / std::f64::consts::TAU;
-                n_strings += 1;
+                phases.push(product[1].atan2(product[0]) / std::f64::consts::TAU);
 
                 if coupling.abs() < 1.0e-14 {
                     continue;
@@ -560,7 +578,7 @@ fn field_operator(
                 }
             }
         }
-        phase[alpha] = total_phase / n_strings.max(1) as f64;
+        phase[alpha] = crate::pbc::berry::average_phase(&phases, [grid.n[beta], grid.n[gamma]])?;
     }
     Ok((terms, phase))
 }
@@ -795,8 +813,8 @@ mod field_component_tests {
         let (inv_re, inv_im) = complex_inverse(&re, &im, n).unwrap();
 
         for (label, left, right) in [
-            ("A A⁻¹", (&re, &im), (&inv_re, &inv_im)),
-            ("A⁻¹ A", (&inv_re, &inv_im), (&re, &im)),
+            ("A A^-1", (&re, &im), (&inv_re, &inv_im)),
+            ("A^-1 A", (&inv_re, &inv_im), (&re, &im)),
         ] {
             let mut worst = 0.0_f64;
             for i in 0..n {
@@ -812,7 +830,7 @@ mod field_component_tests {
                     worst = worst.max((pr - want).abs()).max(pi.abs());
                 }
             }
-            assert!(worst < 1.0e-12, "{label} − I is {worst:.3e}");
+            assert!(worst < 1.0e-12, "{label} - I is {worst:.3e}");
         }
     }
 

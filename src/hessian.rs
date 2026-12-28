@@ -6,10 +6,9 @@
 //! closed-form skeleton second derivative (second-order forward-AD, [`crate::dual2::Dual2`],
 //! of the two-center integral kernels) with the CPHF orbital-relaxation response — no finite
 //! differences. [`numerical_hessian`] (central differences of the analytic gradient, `3N`
-//! columns in parallel on rayon) is retained as the independent validation reference and as
-//! the fallback for open-shell / heavy-element systems. Mass-weighting and diagonalization
-//! (faer) give harmonic frequencies; overall translations and rotations appear as the ~`6`
-//! (5 for linear molecules) near-zero modes.
+//! columns in parallel on rayon) is the independent reference it is tested against. Overall
+//! translations and rotations are projected out, and mass-weighting and diagonalization give the
+//! harmonic frequencies of what is left.
 
 use crate::data_tables::MASS;
 use crate::dual::Scalar;
@@ -19,6 +18,7 @@ use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
 use crate::params::Am1Parameters;
 use crate::scf::Am1Options;
+use crate::scf_engine::FlatMode;
 use crate::system::Molecule;
 
 /// `sqrt(eV / (Å²·amu))` → cm⁻¹ (standard vibrational conversion; 1 unit = 521.47 cm⁻¹).
@@ -64,9 +64,8 @@ pub struct VibrationalModes {
     /// How many rigid-body directions were removed: 6 for a general molecule, 5 for a linear one,
     /// 3 for a single atom, 0 for none.
     ///
-    /// **Discovered, not assumed.** The count is the rank of the translation/rotation span (see
-    /// [`translation_rotation_basis`]), so a linear molecule yields 5 without anything having to
-    /// decide that it is linear.
+    /// 4 in a uniform electric field, which only the rotation about it leaves alone (3 for a
+    /// linear molecule along it), and 3 under a cell.
     pub rigid_body_count: usize,
     /// The **unprojected** `3N` spectrum: every eigenvalue of the mass-weighted Hessian, in
     /// cm⁻¹, ascending.
@@ -102,6 +101,13 @@ pub fn numerical_hessian(
     options: &Am1Options,
     step: f64,
 ) -> Result<Matrix> {
+    if !(step > 0.0 && step.is_finite()) {
+        return Err(crate::error::Am1Error::InvalidInput(format!(
+            "the finite-difference step must be a positive length, got {step}"
+        )));
+    }
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     use rayon::prelude::*;
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
@@ -155,16 +161,20 @@ pub fn vibrational_analysis(
 ) -> Result<VibrationalModes> {
     // CPHF analytic Hessian (no SCF re-runs); UHF takes the coupled α/β path internally.
     let hessian = analytic_hessian(molecule, params, options, step)?;
-    vibrational_analysis_from_hessian(molecule, hessian)
+    vibrational_analysis_from_hessian(molecule, hessian, options.electric_field)
 }
 
 /// [`vibrational_analysis`] on a Hessian that has already been computed.
 ///
 /// Split out so that infrared intensities — which need the Hessian *and* the CPHF response that
 /// produced it — do not pay for a second Hessian to get the normal modes. See [`crate::ir`].
+///
+/// `electric_field` is the field the Hessian was computed in: it leaves only the rotation about
+/// itself free, and the others are librations, which are vibrations like any other.
 pub fn vibrational_analysis_from_hessian(
     molecule: &Molecule,
     hessian: Matrix,
+    electric_field: Option<Vec3>,
 ) -> Result<VibrationalModes> {
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
@@ -196,7 +206,7 @@ pub fn vibrational_analysis_from_hessian(
     // Diagonalizing `Qᵀ H' Q` on an orthonormal basis `Q` of the complement is what makes the
     // count exact and the contamination gone: every eigenvalue that comes back is a vibration by
     // construction, and there is nothing left to threshold.
-    let tr_basis = translation_rotation_basis(molecule);
+    let tr_basis = translation_rotation_basis(molecule, electric_field);
     let rigid_body_count = tr_basis.len();
     let complement = orthogonal_complement(&tr_basis, ndof);
     let nvib = complement.len();
@@ -330,26 +340,19 @@ fn orthogonal_complement(basis: &[Vec<f64>], ndof: usize) -> Vec<Vec<f64>> {
 
 /// An orthonormal basis for the rigid-body subspace, in **mass-weighted** coordinates.
 ///
-/// Three translations `√m_a e_α` and three rotations `√m_a (e_α × (R_a − R_cm))`, orthonormalized
-/// by modified Gram–Schmidt with near-null vectors dropped. A linear molecule yields five vectors
-/// and an atom three, because the rotation about the molecular axis (or any rotation of a single
-/// atom) has zero norm and falls out — which is why the count is discovered rather than assumed.
+/// Three translations `√m_a e_α`, and the rotations `√m_a (u × (R_a − R_cm))` that leave the
+/// energy alone. Taken about the **principal axes** `u`, these are orthogonal as they stand.
 ///
-/// # Under a cell there are no rotations
-///
-/// A rigid rotation is a symmetry of an isolated molecule and **not** of a periodic structure:
-/// rotating the contents of a cell without rotating the lattice changes the energy, so the
-/// rotational directions carry real curvature and are ordinary vibrations of the supercell. Only
-/// the three translations survive. Projecting rotations out of a periodic Hessian would delete
-/// two or three genuine modes — `tests/pbc_phonon.rs` catches it as a mode-count mismatch against
-/// the union of `D(q)` over the commensurate `q`, which is the identity that pins this down.
-fn translation_rotation_basis(molecule: &Molecule) -> Vec<Vec<f64>> {
-    let periodic = molecule.cell.map(|c| c.n_periodic() > 0).unwrap_or(false);
-    translation_rotation_basis_with(molecule, !periodic)
-}
-
-/// [`translation_rotation_basis`] with the rotational block explicitly switched on or off.
-fn translation_rotation_basis_with(molecule: &Molecule, rotations: bool) -> Vec<Vec<f64>> {
+/// * An atom has none.
+/// * A **linear** molecule has two: turning it about its own axis moves nothing. Linear is what no
+///   atom strays from by more than [`LINEAR_WITHIN`]. It has to be a distance and it has to be
+///   decided: through 0.2.3 the axial rotation was dropped only where its norm was below 1e-8,
+///   which no optimized or file-rounded geometry reaches, and what was projected out in its place
+///   was the noise of the coordinates, scaled up to a unit vector. In CO₂ that is a real bend.
+/// * In a **uniform field** there is only the one about the field.
+/// * Under a **cell** there are none: turning the contents of a cell without the lattice changes
+///   the energy, so those directions are ordinary vibrations of the crystal.
+fn translation_rotation_basis(molecule: &Molecule, electric_field: Option<Vec3>) -> Vec<Vec<f64>> {
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
     let mass = |a: usize| MASS[molecule.atoms[a].z as usize];
@@ -362,53 +365,67 @@ fn translation_rotation_basis_with(molecule: &Molecule, rotations: bool) -> Vec<
         }
         com = com / total;
     }
+    let arm = |a: usize| molecule.atoms[a].position - com;
 
-    let mut raw: Vec<Vec<f64>> = Vec::with_capacity(6);
-    for axis in 0..3 {
-        let mut v = vec![0.0; ndof];
-        for a in 0..nat {
-            v[3 * a + axis] = mass(a).sqrt();
-        }
-        raw.push(v);
-    }
-    if rotations {
-        for axis in 0..3 {
-            let e = match axis {
-                0 => Vec3::new(1.0, 0.0, 0.0),
-                1 => Vec3::new(0.0, 1.0, 0.0),
-                _ => Vec3::new(0.0, 0.0, 1.0),
-            };
-            let mut v = vec![0.0; ndof];
+    let mut axes: Vec<Vec3> = Vec::new();
+    let periodic = molecule.cell.is_some_and(|c| c.n_periodic() > 0);
+    if !periodic && nat > 1 {
+        if let Some(f) = electric_field.filter(|f| f.norm() > 0.0) {
+            axes.push(f / f.norm());
+        } else {
+            // `Σ m r rᵀ`; its principal axes are the inertia tensor's.
+            let mut spread = Matrix::zeros(3, 3);
             for a in 0..nat {
-                let d = e.cross(molecule.atoms[a].position - com) * mass(a).sqrt();
-                v[3 * a] = d.x;
-                v[3 * a + 1] = d.y;
-                v[3 * a + 2] = d.z;
+                let r = arm(a).to_array();
+                for i in 0..3 {
+                    for j in 0..3 {
+                        spread[(i, j)] += mass(a) * r[i] * r[j];
+                    }
+                }
             }
-            raw.push(v);
+            if let Ok((_, v)) = symmetric_eigen(&spread) {
+                axes.extend((0..3).map(|k| Vec3::new(v[(0, k)], v[(1, k)], v[(2, k)])));
+            }
         }
+        axes.retain(|u| (0..nat).any(|a| u.cross(arm(a)).norm() > LINEAR_WITHIN));
     }
 
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(6);
-    for mut v in raw {
-        for b in &basis {
-            let dot: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
-            for (x, y) in v.iter_mut().zip(b) {
-                *x -= dot * y;
+    let translations = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    let moves = translations
+        .iter()
+        .map(|e| (0..nat).map(|a| *e * mass(a).sqrt()).collect::<Vec<_>>())
+        .chain(
+            axes.iter()
+                .map(|u| (0..nat).map(|a| u.cross(arm(a)) * mass(a).sqrt()).collect()),
+        );
+    for m in moves {
+        let mut v: Vec<f64> = m.iter().flat_map(|d| d.to_array()).collect();
+        debug_assert_eq!(v.len(), ndof);
+        for _ in 0..2 {
+            for b in &basis {
+                let dot: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
+                for (x, y) in v.iter_mut().zip(b) {
+                    *x -= dot * y;
+                }
             }
         }
         let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        // A rotation about a linear molecule's own axis has zero norm; so does any rotation of a
-        // single atom. Dropping it here is what makes the count 5 or 3 rather than always 6.
-        if norm > 1.0e-8 {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
+        if norm > 0.0 {
+            v.iter_mut().for_each(|x| *x /= norm);
             basis.push(v);
         }
     }
     basis
 }
+
+/// How far (Bohr) an atom of a linear molecule may lie from its axis: 0.02 Å. A bend of about one
+/// degree.
+const LINEAR_WITHIN: f64 = 0.04;
 
 /// **Analytic (CPHF) Cartesian Hessian** (eV/Bohr²).
 ///
@@ -425,9 +442,11 @@ fn translation_rotation_basis_with(molecule: &Molecule, rotations: bool) -> Vec<
 ///   working set is `O(ndof · n_occ · n_vir)` — no dense `ndof × nao²` derivative-Fock or
 ///   response intermediates are ever materialized (memory-lean and rayon-parallel over DOFs).
 ///
-/// Fully analytic for both closed-shell RHF and open-shell UHF (the latter via [`analytic_hessian_uhf`]
+/// Fully analytic for both closed-shell RHF and open-shell UHF (the latter via `analytic_hessian_uhf`
 /// with coupled α/β CPHF), across all valence shells (`n ≤ 3` analytic kernel, `n ≥ 4` via AD
 /// through the numerical overlap quadrature). No finite differences.
+///
+/// `step` is not used: there is no finite difference in here. It is left from when there was.
 pub fn analytic_hessian(
     molecule: &Molecule,
     params: &Am1Parameters,
@@ -479,6 +498,8 @@ pub struct HessianResponse {
     pub hessian: Matrix,
     /// The converged SCF the response was built on.
     pub scf: crate::scf::Am1Result,
+    /// The field it was computed in, which decides what counts as a vibration.
+    pub electric_field: Option<Vec3>,
     /// α (or, for RHF, the single restricted) channel.
     pub alpha: ResponseChannel,
     /// β channel, present only for an unrestricted run.
@@ -500,6 +521,13 @@ impl HessianResponse {
         r
     }
 
+    /// `false` when a perturbation met negative curvature of the orbital Hessian: the SCF solution
+    /// is a saddle point, and a lower state exists. Only seen with
+    /// [`Am1Options::check_stability`] off; with it on, that is an error.
+    pub fn reference_stable(&self) -> bool {
+        self.cphf.iter().all(|o| o.positive_definite)
+    }
+
     /// Number of Cartesian degrees of freedom, `3N`.
     pub fn ndof(&self) -> usize {
         self.alpha.u_ov.len()
@@ -513,11 +541,21 @@ pub fn analytic_hessian_with_response(
     options: &Am1Options,
     step: f64,
 ) -> Result<HessianResponse> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     use crate::dual2::Dual2;
 
+    // No finite differences anywhere, so no step.
+    let _ = step;
+    if options.multipole_cutoff.is_some() {
+        return Err(crate::error::Am1Error::InvalidInput(
+            "the analytic Hessian has no far-field term, and with `multipole_cutoff` it would be \
+             the second derivative of another energy. Clear it for a Hessian"
+                .into(),
+        ));
+    }
     let scf = crate::scf::run_am1(molecule, params, options)?;
     if scf.unrestricted {
-        let _ = step; // UHF path is fully analytic (no finite-difference step)
         return analytic_hessian_uhf(molecule, params, options, scf);
     }
 
@@ -683,13 +721,23 @@ pub fn analytic_hessian_with_response(
     //
     //     Its density-response counterpart rides along in the CPHF below, through the `−V_a`
     //     term that `skeleton_fock_ov` adds to the perturbed Fock matrix.
-    if let Some((_, ewald)) =
-        crate::pbc::ewald::LongRangeMonopole::for_molecule(molecule, &neighbors, options.ewald)?
-    {
+    let long_range = crate::pbc::ewald::LongRangeMonopole::for_model(
+        molecule,
+        params,
+        &basis,
+        &neighbors,
+        options.ewald,
+        options
+            .klopman_ohno_tail
+            .then_some(options.realspace_cutoff),
+    )?;
+    if let Some(monopole) = &long_range {
+        if let Some(s) = &monopole.surface {
+            crate::pbc::surface::PhasedSurface::at_rest(s, &p)?
+                .add_skeleton(|i, j, v| hess[(i, j)] += v[0]);
+        }
         let charges = crate::pbc::ewald::net_charges(molecule, &basis, params, &p)?;
-        for (c, d, block) in crate::pbc::ewald::LongRangeMonopole::energy_hessian(
-            molecule, &neighbors, &ewald, &charges,
-        )? {
+        for (c, d, block) in monopole.energy_hessian(molecule, &charges) {
             for i in 0..3 {
                 for j in 0..3 {
                     hess[(3 * c + i, 3 * d + j)] += block[i][j];
@@ -732,7 +780,7 @@ pub fn analytic_hessian_with_response(
                     basis: &basis,
                     neighbors: &neighbors,
                     exchange_cutoff: options.exchange_cutoff,
-                    use_ewald: options.ewald,
+                    long_range: long_range.as_ref(),
                     electric_field: options.electric_field,
                 },
                 &p,
@@ -743,6 +791,7 @@ pub fn analytic_hessian_with_response(
         // CPHF response ov-blocks — independent per DOF, solved in parallel. Everything the
         // solve needs but the perturbation itself is invariant across them, and is bundled so
         // the solver and its fallback cannot be handed different Hamiltonians.
+        let stop = crate::interrupt::Token::current();
         let ctx = CphfContext {
             cv: &cv,
             co: &co,
@@ -751,17 +800,32 @@ pub fn analytic_hessian_with_response(
             basis: &basis,
             core: &core,
             max_iter: options.cphf_max_iter,
+            stop: stop.clone(),
             tol: options.cphf_tol,
+        };
+        let gaps: Vec<f64> = denom.as_slice().iter().map(|d| -d).collect();
+        let narrow = gaps.iter().any(|g| *g < crate::scf_engine::SEARCH_GAP);
+        let flat = if narrow {
+            let neg_denom = Matrix::from_row_major(nvir, n_occ, gaps.clone());
+            crate::scf_engine::flat_modes(&gaps, |x| {
+                stop.check()?;
+                let u = Matrix::from_row_major(nvir, n_occ, x.to_vec());
+                Ok(apply_orbital_hessian(&ctx, &u, &neg_denom)?
+                    .as_slice()
+                    .to_vec())
+            })?
+        } else {
+            Vec::new()
         };
         let solved: Vec<(Matrix, CphfOutcome)> = {
             let _t = crate::timing::Timer::start("hess:cphf");
             use rayon::prelude::*;
             gov.par_iter()
-                .map(|g| cphf_ov(&ctx, g, &denom))
+                .map(|g| cphf_ov(&ctx, g, &denom, &flat))
                 .collect::<Result<Vec<_>>>()?
         };
         let (uov, outcomes): (Vec<Matrix>, Vec<CphfOutcome>) = solved.into_iter().unzip();
-        check_cphf(&outcomes, options.cphf_max_iter)?;
+        check_cphf(&outcomes, options.cphf_max_iter, !options.check_stability)?;
 
         // Assemble H_relax[a][b] = 4 G^a : U^b.
         //
@@ -818,11 +882,20 @@ pub fn analytic_hessian_with_response(
     }
     Ok(HessianResponse {
         hessian: sym,
-        scf,
+        electric_field: options.electric_field,
+        scf: judged(scf, &outcomes_out),
         alpha: channel,
         beta: None,
         cphf: outcomes_out,
     })
+}
+
+/// `scf`, marked unstable if the response equations found it so.
+fn judged(mut scf: crate::scf::Am1Result, outcomes: &[CphfOutcome]) -> crate::scf::Am1Result {
+    if outcomes.iter().any(|o| !o.positive_definite) {
+        scf.stable = Some(false);
+    }
+    scf
 }
 
 /// Copy `count` columns of `c` starting at `start` into a fresh `nao × count` matrix.
@@ -881,7 +954,8 @@ struct SkeletonContext<'a> {
     basis: &'a crate::basis::Basis,
     neighbors: &'a crate::neighbors::NeighborList,
     exchange_cutoff: Option<f64>,
-    use_ewald: bool,
+    /// The correction the ground state was converged with.
+    long_range: Option<&'a crate::pbc::ewald::LongRangeMonopole>,
     electric_field: Option<Vec3>,
 }
 
@@ -906,7 +980,7 @@ fn skeleton_fock_ov(
         basis,
         neighbors,
         exchange_cutoff,
-        use_ewald,
+        long_range,
         electric_field,
     } = *ctx;
     let (cv, co) = (blocks.cv, blocks.co);
@@ -917,20 +991,17 @@ fn skeleton_fock_ov(
     let nao = basis.nao;
     let beta = |e: &crate::params::Am1Element, orb: u8| if orb == 0 { e.beta_s } else { e.beta_p };
 
-    // Ewald data for the long-range correction's contribution to the perturbed Fock, or `None`
-    // when the correction does not apply. Built once, outside the per-atom loop.
-    let long_range = match (
-        use_ewald.then_some(()),
-        molecule.cell.filter(|c| c.n_periodic() >= 1),
-    ) {
-        (Some(()), Some(cell)) => match crate::pbc::ewald::LongRangeKernel::for_lattice(&cell)? {
-            Some(kernel) => {
-                let charges = crate::pbc::ewald::net_charges(molecule, basis, params, p)?;
-                Some((kernel, cell, charges))
-            }
-            None => None,
-        },
-        _ => None,
+    let long_range = match long_range {
+        Some(monopole) => {
+            let charges = crate::pbc::ewald::net_charges(molecule, basis, params, p)?;
+            let surface = monopole
+                .surface
+                .as_ref()
+                .map(|s| crate::pbc::surface::PhasedSurface::at_rest(s, p))
+                .transpose()?;
+            Some((monopole, charges, surface))
+        }
+        None => None,
     };
 
     // Per atom: the three projected ov-blocks (x, y, z).
@@ -1065,7 +1136,15 @@ fn skeleton_fock_ov(
             // with `V_a = Σ_b Δ_ab Q_b`, so at fixed charges the perturbed Fock carries
             // `−∂V_a/∂R_c = −Σ_b g_ab·(δ_bc − δ_ac) Q_b` — the piece that lets the CPHF see the
             // charges rearranging in response to the displacement.
-            if let Some((ewald, lattice, charges)) = &long_range {
+            if let Some((monopole, charges, surface)) = &long_range {
+                if let Some(s) = surface {
+                    for (axis, fm) in fmat.iter_mut().enumerate() {
+                        let change = s.fock_of_displacement(c, axis).0;
+                        for (f, x) in fm.as_mut_slice().iter_mut().zip(change.as_slice()) {
+                            *f += x;
+                        }
+                    }
+                }
                 for a in 0..nat {
                     // `g_ab ≡ ∂Δ_ab/∂r` at `r = R_b − R_a`, so `∂Δ_ab/∂R_c = g_ab (δ_bc − δ_ac)`.
                     // Only terms involving `c` survive.
@@ -1076,21 +1155,11 @@ fn skeleton_fock_ov(
                                 continue;
                             }
                             let r = molecule.atoms[b].position - molecule.atoms[a].position;
-                            dv -= crate::pbc::ewald::delta_gradient(
-                                r,
-                                lattice,
-                                &neighbors.translations,
-                                ewald,
-                            ) * *qb;
+                            dv -= monopole.pair_gradient(a, b, r) * *qb;
                         }
                     } else {
                         let r = molecule.atoms[c].position - molecule.atoms[a].position;
-                        dv += crate::pbc::ewald::delta_gradient(
-                            r,
-                            lattice,
-                            &neighbors.translations,
-                            ewald,
-                        ) * charges[c];
+                        dv += monopole.pair_gradient(a, c, r) * charges[c];
                     }
                     let off = basis.atom_offset[a];
                     for (axis, d) in [dv.x, dv.y, dv.z].iter().enumerate() {
@@ -1387,6 +1456,7 @@ struct CphfContext<'a> {
     /// Iteration cap and residual threshold for this solve, from [`crate::Am1Options`].
     max_iter: usize,
     tol: f64,
+    stop: crate::interrupt::Token,
 }
 
 fn apply_orbital_hessian(ctx: &CphfContext<'_>, u: &Matrix, neg_denom: &Matrix) -> Result<Matrix> {
@@ -1443,7 +1513,35 @@ fn apply_orbital_hessian(ctx: &CphfContext<'_>, u: &Matrix, neg_denom: &Matrix) 
 /// If `B` turns out not to be positive definite along the search direction — an unstable SCF
 /// solution, which this code cannot rule out — CG cannot proceed, and the solve falls back to
 /// the fixed-point iteration rather than returning something wrong.
-fn cphf_ov(ctx: &CphfContext<'_>, g_ov: &Matrix, denom: &Matrix) -> Result<(Matrix, CphfOutcome)> {
+fn cphf_ov(
+    ctx: &CphfContext<'_>,
+    g_ov: &Matrix,
+    denom: &Matrix,
+    flat_modes: &[FlatMode],
+) -> Result<(Matrix, CphfOutcome)> {
+    let (mut u, outcome) = cphf_ov_beside(ctx, g_ov, denom, flat_modes)?;
+    if !flat_modes.is_empty() {
+        let mut b = negated(g_ov);
+        FlatMode::solve(flat_modes, &mut [u.as_mut_slice()], &[b.as_mut_slice()]);
+    }
+    Ok((u, outcome))
+}
+
+fn negated(m: &Matrix) -> Matrix {
+    let mut out = m.clone();
+    for v in out.as_mut_slice() {
+        *v = -*v;
+    }
+    out
+}
+
+/// [`cphf_ov`] without the part along `flat_modes`.
+fn cphf_ov_beside(
+    ctx: &CphfContext<'_>,
+    g_ov: &Matrix,
+    denom: &Matrix,
+    flat_modes: &[FlatMode],
+) -> Result<(Matrix, CphfOutcome)> {
     let mut neg_denom = denom.clone();
     for v in neg_denom.as_mut_slice() {
         *v = -*v;
@@ -1454,6 +1552,7 @@ fn cphf_ov(ctx: &CphfContext<'_>, g_ov: &Matrix, denom: &Matrix) -> Result<(Matr
         for (zv, dv) in z.as_mut_slice().iter_mut().zip(neg_denom.as_slice()) {
             *zv = if dv.abs() < 1.0e-10 { 0.0 } else { *zv / *dv };
         }
+        FlatMode::remove(flat_modes, &mut [z.as_mut_slice()]);
         z
     };
     let axpy = |y: &mut Matrix, a: f64, x: &Matrix| {
@@ -1467,6 +1566,7 @@ fn cphf_ov(ctx: &CphfContext<'_>, g_ov: &Matrix, denom: &Matrix) -> Result<(Matr
     for v in b.as_mut_slice() {
         *v = -*v;
     }
+    FlatMode::remove(flat_modes, &mut [b.as_mut_slice()]);
 
     // Start from the uncoupled solution, which is what the fixed-point solver also used.
     let mut u = precondition(&b);
@@ -1488,24 +1588,31 @@ fn cphf_ov(ctx: &CphfContext<'_>, g_ov: &Matrix, denom: &Matrix) -> Result<(Matr
     }
 
     for iter in 2..=ctx.max_iter {
+        ctx.stop.check()?;
         let bp = apply_orbital_hessian(ctx, &p, &neg_denom)?;
         let pbp = p.frobenius_dot(&bp);
-        // Negated `>` rather than `<=`: a NaN curvature is exactly the case that must fall back,
-        // and `NaN <= 0.0` is false. Clippy objects to the idiom precisely because the two
-        // differ on unordered values, which is the reason for writing it this way.
+        let flat = FLAT * weighted_norm2(&p, &neg_denom);
+        if pbp.abs() <= flat && outcome.residual < 1.0e3 * ctx.tol {
+            // The perturbation does not reach this direction: what is left of the residual is
+            // round-off along a rotation that costs nothing, like that of a degenerate orbital.
+            outcome.converged = true;
+            break;
+        }
+        // Negated `>` rather than `<=`, so that a NaN curvature falls back too.
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(pbp > 0.0) {
             // Not positive definite along this direction. Rather than press on with a step that
             // has no variational meaning, hand the problem to the fixed-point solver — and record
-            // *why*, because "the SCF is at a saddle point" and "the solve needs more iterations"
-            // call for different things from the caller.
+            // *why*: "the SCF is at a saddle point" is an error of its own, whether or not the
+            // fallback converges to something.
             let (u, mut fallback) = cphf_ov_fixed_point(ctx, g_ov, denom)?;
-            fallback.positive_definite = false;
+            fallback.positive_definite = pbp >= -flat;
             return Ok((u, fallback));
         }
         let alpha = rz / pbp;
         axpy(&mut u, alpha, &p);
         axpy(&mut r, -alpha, &bp);
+        FlatMode::remove(flat_modes, &mut [r.as_mut_slice()]);
         z = precondition(&r);
         let residual = z.frobenius_dot(&z).sqrt();
         if cphf_debug() {
@@ -1552,6 +1659,7 @@ fn cphf_ov_fixed_point(
     let mut outcome = CphfOutcome::default();
 
     for iter in 1..=ctx.max_iter {
+        ctx.stop.check()?;
         // Three phases, timed separately because which one dominates is not obvious and the
         // answer decides where optimization effort goes. The Fock build looks like the expensive
         // one; the two MO<->AO transforms around it are `nao² × n_occ` matmuls and are not.
@@ -1624,28 +1732,33 @@ fn cphf_ov_fixed_point(
     Ok((u, outcome))
 }
 
-/// Fail if any perturbation's CPHF solve hit the iteration limit.
-fn check_cphf(outcomes: &[CphfOutcome], max_iter: usize) -> Result<()> {
-    let failed = outcomes.iter().filter(|o| !o.converged).count();
+/// A curvature smaller than this, relative to the orbital-energy differences alone, is none.
+const FLAT: f64 = 1.0e-7;
+
+/// `Σ d p²`, the curvature along `p` without the two-electron terms.
+fn weighted_norm2(p: &Matrix, d: &Matrix) -> f64 {
+    let pairs = p.as_slice().iter().zip(d.as_slice());
+    pairs.map(|(p, d)| p * p * d.abs()).sum()
+}
+
+/// Fail if any perturbation's CPHF solve hit the iteration limit, or found the SCF to be at a
+/// saddle point: the response there, converged or not, is not that of a ground state.
+///
+/// `saddle_allowed` is for a caller who turned the stability check off to stay on one solution:
+/// its response is well defined, and [`HessianResponse::reference_stable`] says what it is.
+fn check_cphf(outcomes: &[CphfOutcome], max_iter: usize, saddle_allowed: bool) -> Result<()> {
+    let bad = |o: &&CphfOutcome| !(o.converged && (o.positive_definite || saddle_allowed));
+    let failed = outcomes.iter().filter(bad).count();
     if failed == 0 {
         return Ok(());
     }
-    let residual = outcomes
-        .iter()
-        .filter(|o| !o.converged)
-        .map(|o| o.residual)
-        .fold(0.0_f64, f64::max);
-    // A failure with non-positive curvature is a different diagnosis, and the difference matters
-    // to whoever reads it: an unstable SCF solution cannot be fixed by iterating harder or by
-    // loosening a tolerance, and the response it would produce has no variational meaning.
-    let unstable = outcomes
-        .iter()
-        .any(|o| !o.converged && !o.positive_definite);
     Err(crate::error::Am1Error::CphfNotConverged {
         perturbations: failed,
         iterations: max_iter,
-        residual,
-        unstable,
+        residual: crate::optimizer::max_abs(outcomes.iter().filter(bad).map(|o| o.residual)),
+        // An unstable SCF solution cannot be fixed by iterating harder or by loosening a
+        // tolerance, so whoever reads this has to be told which of the two it is.
+        unstable: outcomes.iter().filter(bad).any(|o| !o.positive_definite),
     })
 }
 
@@ -1680,12 +1793,10 @@ fn analytic_hessian_uhf(
                 .into(),
         ));
     }
-    if options.multipole_cutoff.is_some() {
+    if options.exchange_cutoff.is_some() {
         return Err(crate::error::Am1Error::InvalidInput(
-            "the analytic UHF Hessian does not implement the far-field monopole screening: its \
-             skeleton loop visits every pair while a screened `H_core` would not, so the two \
-             halves would describe different Hamiltonians. Clear `multipole_cutoff` for an \
-             open-shell Hessian."
+            "the analytic UHF Hessian does not taper the exchange. Clear `exchange_cutoff` for an \
+             open-shell Hessian of a molecule"
                 .into(),
         ));
     }
@@ -1723,7 +1834,7 @@ fn analytic_hessian_uhf(
     let (eps_a, ca) = symmetric_eigen(&fa)?;
     let (eps_b, cb) = symmetric_eigen(&fb)?;
     let n_alpha = scf.n_occ;
-    let n_beta = scf.n_occ - (options.multiplicity - 1);
+    let n_beta = scf.beta.as_ref().map_or(n_alpha, |b| b.n_occ);
 
     // 1) Skeleton (fixed-density) second derivative — spin-resolved exchange.
     let mut hess = Matrix::zeros(ndof, ndof);
@@ -1866,7 +1977,7 @@ fn analytic_hessian_uhf(
                 basis: &basis,
                 neighbors: &neighbors,
                 exchange_cutoff: options.exchange_cutoff,
-                use_ewald: options.ewald,
+                long_range: None,
                 electric_field: options.electric_field,
             },
             SpinDensities {
@@ -1878,32 +1989,39 @@ fn analytic_hessian_uhf(
             OvBlocks { cv: &cvb, co: &cob },
         )?;
 
+        let ctx = UcphfContext {
+            alpha: OvBlocks { cv: &cva, co: &coa },
+            beta: OvBlocks { cv: &cvb, co: &cob },
+            molecule,
+            params,
+            basis: &basis,
+            core: &core,
+            max_iter: options.cphf_max_iter,
+            stop: crate::interrupt::Token::current(),
+            tol: options.cphf_tol,
+        };
+        let [neg_a, neg_b] = [&denom_a, &denom_b].map(|d| {
+            let gaps = d.as_slice().iter().map(|x| -x).collect();
+            Matrix::from_row_major(d.rows, d.cols, gaps)
+        });
+        let gaps = [neg_a.as_slice(), neg_b.as_slice()].concat();
+        let flat = crate::scf_engine::flat_modes(&gaps, |x| {
+            ctx.stop.check()?;
+            let (a, b) = x.split_at(neg_a.as_slice().len());
+            let ua = Matrix::from_row_major(neg_a.rows, neg_a.cols, a.to_vec());
+            let ub = Matrix::from_row_major(neg_b.rows, neg_b.cols, b.to_vec());
+            let (a, b) = apply_ucphf_operator(&ctx, &ua, &ub, &neg_a, &neg_b)?;
+            Ok([a.as_slice(), b.as_slice()].concat())
+        })?;
         let solved: Vec<(Matrix, Matrix, CphfOutcome)> = {
             use rayon::prelude::*;
             (0..ndof)
                 .into_par_iter()
-                .map(|t| {
-                    ucphf_ov(
-                        &UcphfContext {
-                            alpha: OvBlocks { cv: &cva, co: &coa },
-                            beta: OvBlocks { cv: &cvb, co: &cob },
-                            molecule,
-                            params,
-                            basis: &basis,
-                            core: &core,
-                            max_iter: options.cphf_max_iter,
-                            tol: options.cphf_tol,
-                        },
-                        &gova[t],
-                        &govb[t],
-                        &denom_a,
-                        &denom_b,
-                    )
-                })
+                .map(|t| ucphf_ov(&ctx, &gova[t], &govb[t], &denom_a, &denom_b, &flat))
                 .collect::<Result<Vec<_>>>()?
         };
         let outcomes: Vec<CphfOutcome> = solved.iter().map(|s| s.2).collect();
-        check_cphf(&outcomes, options.cphf_max_iter)?;
+        check_cphf(&outcomes, options.cphf_max_iter, !options.check_stability)?;
         let uovs: Vec<(Matrix, Matrix)> = solved.into_iter().map(|(a, b, _)| (a, b)).collect();
 
         use rayon::prelude::*;
@@ -1940,7 +2058,8 @@ fn analytic_hessian_uhf(
     }
     Ok(HessianResponse {
         hessian: sym,
-        scf,
+        electric_field: options.electric_field,
+        scf: judged(scf, &outcomes_out),
         alpha: channel_a,
         beta: Some(channel_b),
         cphf: outcomes_out,
@@ -2151,6 +2270,7 @@ struct UcphfContext<'a> {
     /// Iteration cap and residual threshold for this solve, from [`crate::Am1Options`].
     max_iter: usize,
     tol: f64,
+    stop: crate::interrupt::Token,
 }
 
 /// Apply the **coupled** orbital Hessian to a `(U_α, U_β)` pair.
@@ -2233,6 +2353,28 @@ fn ucphf_ov(
     gb: &Matrix,
     denom_a: &Matrix,
     denom_b: &Matrix,
+    flat_modes: &[FlatMode],
+) -> Result<(Matrix, Matrix, CphfOutcome)> {
+    let (mut ua, mut ub, outcome) = ucphf_ov_beside(ctx, ga, gb, denom_a, denom_b, flat_modes)?;
+    if !flat_modes.is_empty() {
+        let (mut ba, mut bb) = (negated(ga), negated(gb));
+        FlatMode::solve(
+            flat_modes,
+            &mut [ua.as_mut_slice(), ub.as_mut_slice()],
+            &[ba.as_mut_slice(), bb.as_mut_slice()],
+        );
+    }
+    Ok((ua, ub, outcome))
+}
+
+/// [`ucphf_ov`] without the part along `flat_modes`.
+fn ucphf_ov_beside(
+    ctx: &UcphfContext<'_>,
+    ga: &Matrix,
+    gb: &Matrix,
+    denom_a: &Matrix,
+    denom_b: &Matrix,
+    flat_modes: &[FlatMode],
 ) -> Result<(Matrix, Matrix, CphfOutcome)> {
     let negate = |d: &Matrix| -> Matrix {
         let mut n = d.clone();
@@ -2243,12 +2385,20 @@ fn ucphf_ov(
     };
     let (neg_a, neg_b) = (negate(denom_a), negate(denom_b));
     // M⁻¹: divide by (ε_a − ε_i), with the near-degenerate guard the fixed point uses.
-    let precondition = |x: &Matrix, d: &Matrix| -> Matrix {
+    let divided = |x: &Matrix, d: &Matrix| -> Matrix {
         let mut z = x.clone();
         for (zv, dv) in z.as_mut_slice().iter_mut().zip(d.as_slice()) {
             *zv = if dv.abs() < 1.0e-10 { 0.0 } else { *zv / *dv };
         }
         z
+    };
+    let project = |a: &mut Matrix, b: &mut Matrix| {
+        FlatMode::remove(flat_modes, &mut [a.as_mut_slice(), b.as_mut_slice()]);
+    };
+    let precondition = |a: &Matrix, b: &Matrix| -> (Matrix, Matrix) {
+        let (mut a, mut b) = (divided(a, &neg_a), divided(b, &neg_b));
+        project(&mut a, &mut b);
+        (a, b)
     };
     let axpy = |y: &mut Matrix, a: f64, x: &Matrix| {
         for (yv, xv) in y.as_mut_slice().iter_mut().zip(x.as_slice()) {
@@ -2268,15 +2418,15 @@ fn ucphf_ov(
         *v = -*v;
     }
 
+    project(&mut ba, &mut bb);
+
     // Start from the uncoupled solution, which is where the fixed point also starts.
-    let mut ua = precondition(&ba, &neg_a);
-    let mut ub = precondition(&bb, &neg_b);
+    let (mut ua, mut ub) = precondition(&ba, &bb);
     let (mut ra, mut rb) = (ba.clone(), bb.clone());
     let (bua, bub) = apply_ucphf_operator(ctx, &ua, &ub, &neg_a, &neg_b)?;
     axpy(&mut ra, -1.0, &bua);
     axpy(&mut rb, -1.0, &bub);
-    let mut za = precondition(&ra, &neg_a);
-    let mut zb = precondition(&rb, &neg_b);
+    let (mut za, mut zb) = precondition(&ra, &rb);
     let (mut pa, mut pb) = (za.clone(), zb.clone());
     let mut rz = dot(&ra, &rb, &za, &zb);
     let mut outcome = CphfOutcome {
@@ -2291,14 +2441,19 @@ fn ucphf_ov(
     }
 
     for iter in 2..=ctx.max_iter {
+        ctx.stop.check()?;
         let (bpa, bpb) = apply_ucphf_operator(ctx, &pa, &pb, &neg_a, &neg_b)?;
         let pbp = dot(&pa, &pb, &bpa, &bpb);
-        // Negated `>` rather than `<=`: a NaN curvature is exactly the case that must fall back,
-        // and `NaN <= 0.0` is false.
+        let flat = FLAT * (weighted_norm2(&pa, &neg_a) + weighted_norm2(&pb, &neg_b));
+        if pbp.abs() <= flat && outcome.residual < 1.0e3 * ctx.tol {
+            outcome.converged = true;
+            break;
+        }
+        // As in [`cphf_ov`].
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(pbp > 0.0) {
             let (ua, ub, mut fallback) = ucphf_ov_fixed_point(ctx, ga, gb, denom_a, denom_b)?;
-            fallback.positive_definite = false;
+            fallback.positive_definite = pbp >= -flat;
             return Ok((ua, ub, fallback));
         }
         let alpha = rz / pbp;
@@ -2306,8 +2461,8 @@ fn ucphf_ov(
         axpy(&mut ub, alpha, &pb);
         axpy(&mut ra, -alpha, &bpa);
         axpy(&mut rb, -alpha, &bpb);
-        za = precondition(&ra, &neg_a);
-        zb = precondition(&rb, &neg_b);
+        project(&mut ra, &mut rb);
+        (za, zb) = precondition(&ra, &rb);
         let residual = dot(&za, &zb, &za, &zb).sqrt();
         if cphf_debug() {
             eprintln!("      ucphf cg iter {iter:3}  residual {residual:.6e}");
@@ -2361,6 +2516,7 @@ fn ucphf_ov_fixed_point(
     let mut errors_b: Vec<Matrix> = Vec::with_capacity(CPHF_DIIS_DEPTH);
     let mut outcome = CphfOutcome::default();
     for iter in 1..=ctx.max_iter {
+        ctx.stop.check()?;
         let dpa = ao_response_density_w(&ua, cva, coa, 1.0);
         let dpb = ao_response_density_w(&ub, cvb, cob, 1.0);
         let mut dpt = dpa.clone();
@@ -2627,7 +2783,7 @@ mod tests {
         let params = Am1Parameters::standard().unwrap();
         let opts = Am1Options::default();
         let hessian = analytic_hessian(&mol, &params, &opts, 1.0e-3).unwrap();
-        let vib = vibrational_analysis_from_hessian(&mol, hessian.clone()).unwrap();
+        let vib = vibrational_analysis_from_hessian(&mol, hessian.clone(), None).unwrap();
 
         // The 0.2.2 route: mass-weight and diagonalize the whole thing.
         let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;

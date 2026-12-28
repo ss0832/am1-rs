@@ -43,8 +43,8 @@
 //! periodic dipole is not. See [`crate::pbc::hessian::dielectric_tensor`] for the measurement of
 //! that cancellation.
 //!
-//! For the same reason a uniform external field is offered for **molecules only**: `F·R` is
-//! unbounded below and is not a periodic perturbation.
+//! For the same reason a uniform external field must be **orthogonal to every lattice vector**: along
+//! one `F·R` is unbounded below and is not a periodic perturbation.
 
 use crate::basis::Basis;
 use crate::error::Result;
@@ -101,9 +101,9 @@ pub fn nuclear_dipole(molecule: &Molecule, params: &Am1Parameters) -> Result<Vec
 
 /// Total dipole `μ = Σ_a Z_a R_a − Tr[P M]` for a density `p`, in e·Bohr.
 ///
-/// This is the same quantity [`crate::scf::Am1Result::dipole_debye`] reports, before the Debye
-/// conversion. `tests/` asserts the two agree, which is what keeps this module's convention and
-/// the SCF's assembly from drifting apart.
+/// Of a neutral molecule this is what [`crate::scf::Am1Result::dipole_debye`] reports, before the
+/// conversion to Debye. The dipole of an ion depends on the origin; this one is about that of the
+/// coordinates, and the reported one about the centre of mass.
 pub fn dipole_from_density(
     molecule: &Molecule,
     basis: &Basis,

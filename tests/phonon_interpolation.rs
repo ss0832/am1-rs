@@ -24,7 +24,7 @@ use am1_rs::pbc::phonon::ForceConstants;
 use am1_rs::pbc::KPoint;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 /// AM1's own H₂ bond length; see the note in `tests/pbc_phonon.rs`.
 const H2_BOND: f64 = 0.6766;
 
@@ -161,7 +161,10 @@ fn the_old_labelling_agrees_only_at_the_commensurate_q() {
         let worst = a
             .iter()
             .zip(&b)
-            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
+            // `ω²` is what the matrices agree on; near zero its square root magnifies round-off.
+            .fold(0.0_f64, |m, (x, y)| {
+                m.max((x * x.abs() - y * y.abs()).abs() / x.abs().max(y.abs()).max(1.0))
+            });
         eprintln!("    q = {m}/{repeats}: folded vs wrapped differ by {worst:.3e} cm^-1");
         assert!(
             worst < 1.0e-8,

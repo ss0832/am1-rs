@@ -28,7 +28,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{pbc_energy_and_gradient, KMesh, PbcOptions};
 use am1_rs::{analytic_hessian, Am1Options, Am1Parameters, Atom, Matrix, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A chain of H2 units along x, distorted so nothing vanishes by symmetry.
 fn distorted_chain(a: f64) -> Molecule {

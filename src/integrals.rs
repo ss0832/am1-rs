@@ -169,11 +169,7 @@ impl<S: Scalar> PairTwoElecG<S> {
     /// Number of packed bra pairs — `10` for an `s,p` atom, `1` for hydrogen.
     #[inline]
     pub fn packed_bras(&self) -> usize {
-        if self.w_cols == 0 {
-            0
-        } else {
-            self.w.len() / self.w_cols
-        }
+        self.w.len().checked_div(self.w_cols).unwrap_or(0)
     }
 
     /// Number of packed ket pairs, i.e. the length of a [`Self::two_e_row`].

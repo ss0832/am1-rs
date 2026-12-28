@@ -27,7 +27,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{born_charges, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water_chain(spacing_ang: f64) -> Molecule {
     let l = spacing_ang * ANG;
@@ -196,7 +196,9 @@ fn the_born_charges_match_a_finite_difference_of_the_cell_dipole() {
                 dipole(&m)
             };
             let fd = (shifted(step) - shifted(-step)) / (2.0 * step);
-            for (alpha, f) in [fd.x, fd.y, fd.z].iter().enumerate() {
+            // Across the chain only: along it the dipole of the listed atoms is not the
+            // polarization. `tests/pbc_position_operator.rs` has the reference for that one.
+            for (alpha, f) in [(1, fd.y), (2, fd.z)] {
                 worst = worst.max((analytic[a][alpha][beta] - f).abs());
             }
         }

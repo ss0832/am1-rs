@@ -221,7 +221,11 @@ pub fn long_range_energy_term(
     p_tot: &Matrix,
 ) -> Result<f64> {
     let v = long_range_potential(molecule, basis, params, core, p_tot)?;
-    long_range_energy_from_potential(molecule, params, &v)
+    let dipoles = core
+        .surface
+        .as_ref()
+        .map_or(0.0, |s| s.energy_offset(&s.potentials(&s.moments(p_tot))));
+    Ok(long_range_energy_from_potential(molecule, params, &v)? + dipoles)
 }
 
 /// The `+½ Σ_a Z_a V_a` (eV) for a potential already in hand. See [`long_range_energy_term`].
@@ -316,6 +320,14 @@ pub fn build_fock_spin_with(
                 f[(off + k, off + k)] += s;
             }
         }
+    }
+
+    if let Some(surface) = &core.surface {
+        let moments = match base {
+            FockBase::CoreHamiltonian => surface.moments(p_tot),
+            FockBase::Zero => surface.moments_of_change(p_tot),
+        };
+        surface.add_to_fock(&mut f, &surface.potentials(&moments));
     }
 
     // One-center (intra-atomic) contributions.

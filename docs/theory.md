@@ -38,20 +38,35 @@ Coulomb (J) and exchange (K) from the rotated integrals. Because the basis is tr
 orthonormal, the SCF is the plain eigenproblem `F C = C ε` (no `S`).
 
 **Convergence acceleration** (`ScfAccelerator`, default `AdiisCdiis`): **A-DIIS** (Hu & Yang
-2010) is used while the commutator error `‖[F,P]‖` is large — its coefficients are constrained
+2010) is used while the commutator error `‖[F,P]‖` is large. Its coefficients are constrained
 to the probability simplex (`c ≥ 0`, `Σc = 1`), which prevents the runaway extrapolation plain
-DIIS can produce far from convergence — and the method **switches to Pulay CDIIS** (faster near
-the solution) once the error drops below `adiis_switch`. All accelerators reach the same SCF
-fixed point; the hybrid is the most robust and, in practice, also the fewest iterations.
-Second-order SOSCF (orbital-Hessian Newton) would give quadratic final convergence but is heavy
-for a minimal-basis semiempirical method — a documented optional follow-up.
+DIIS can produce far from convergence. The method switches to Pulay's CDIIS, faster near the
+solution, once the error drops below `adiis_switch`. If neither settles, the energy is minimized
+directly over orbital rotations.
 
-**Under a cell this is not enough**, and the periodic solver carries a second layer: a controller
-that reads the residual trace and answers charge sloshing with **Kerker preconditioning** and a
-stalled residual with a raised — then annealed — electronic temperature. The interesting part is
-the form Kerker takes without a plane-wave grid: `q²/(q² + q₀²)` rewritten against the Coulomb
-kernel is `(1 + κγ)⁻¹`, and NDDO's monopole `γ_ab` is exactly the atom-resolved Coulomb interaction
-that expression wants. See [pbc.md](pbc.md#the-scf-when-it-will-not-converge).
+**A converged SCF is a stationary point, not necessarily the ground state.** So the lowest
+eigenvalue of the orbital Hessian is computed (Davidson), and while it is negative the SCF goes
+downhill along that direction and converges again. For an open shell or a small gap, where several
+minima are common, it is also started over from scrambled densities (20 for an open shell, and more, up
+to 100, until the lowest state has come up three times), and then from the lowest state found with one
+electron moved between the two highest occupied and the two lowest empty levels, or one in each spin
+channel, again and again until no such move leads any lower. (Molecules of up to 12 orbitals, two or
+three atoms, try four levels, from the four lowest states, and are also started from atoms with full and
+empty p orbitals.) The noise is drawn in an order and along axes that follow from the shape of the molecule, not
+from how it is written down.
+
+It remains a search. Of 160 random clusters of three to eight atoms, most of them nothing a chemist
+would draw and with many states each, 12 do not end in the lowest state that is known from a search
+five times as long. None is above MOPAC's.
+
+The search takes ten to a hundred times as long as the one SCF run it follows. A relaxation makes it at
+the first and the last geometry only, and follows the state in between.
+`Am1Result::stable` says what the check found; `check_stability = false` turns all of this off. A
+lowest state found this way is not proven to be the global minimum. See
+[methods.md](methods.md#agreement-with-mopac) for how it compares with MOPAC.
+
+Under a cell the same scheme runs with energy interpolation (EDIIS) in place of A-DIIS, and with
+optimal damping where bands are partly filled. See [pbc.md](pbc.md#the-scf-when-it-will-not-converge).
 
 ## Core–core repulsion (`repulsion.rs`)
 
@@ -88,8 +103,8 @@ integral kernels are generic over a `Scalar` trait, and instantiating them at a 
 `∂(μν|λσ)/∂R`, `∂S/∂R`, `∂e1b/∂R`, `∂E_core/∂R` of the same expressions used for the energy.
 Per atom pair these are contracted with the fixed converged density (resonance + core-attraction
 + Coulomb + exchange), so no SCF re-runs or full-molecule finite differences are needed. The
-result matches a full-SCF finite difference to ~1e-7 eV/Bohr. (Open-shell UHF uses the
-fixed-density Hellmann–Feynman evaluation, which is also exact.)
+result matches a full-SCF finite difference to ~1e-7 eV/Bohr. The same code serves the
+unrestricted case, with each spin's own exchange.
 
 ## Analytic Hessian and CPHF (`hessian.rs`)
 
@@ -136,9 +151,10 @@ The convergence test is the same quantity in both, deliberately: the fixed point
 `‖U_{n+1} − U_n‖` is identically `‖M⁻¹r‖`, the preconditioned residual CG already forms each
 iteration. So the tolerance did not need retuning and the two are directly comparable.
 
-If the operator turns out not to be positive definite along a search direction — an unstable SCF
-solution, which this code does not otherwise detect — CG cannot proceed, and the solve falls back
-to the fixed-point iteration rather than taking a step with no variational meaning.
+If the operator turns out not to be positive definite along a search direction, the SCF solution is
+a saddle point, and its response is not that of a ground state: that is an error. With
+`check_stability = false` the caller has asked for that solution, and gets its response from the
+fixed-point iteration, with `stable = Some(false)` in the result.
 
 Three implementation points worth stating, because each was a bug at some stage:
 
@@ -152,9 +168,7 @@ Three implementation points worth stating, because each was a bug at some stage:
 * **Integer occupations are assumed, and under a cell that assumption is now checked.** The sum
   runs over occupied × virtual, which presupposes that every orbital is one or the other: there is
   no `∂f/∂ε` term, so the response cannot move charge across a Fermi surface. For a molecule this
-  is unremarkable. Under a cell with smearing it is not, and through 0.2.2 the periodic paths ran
-  on a partially filled band anyway — the CPHF one dropping it from both sets, DFPT freezing the
-  occupation difference. `Am1Error::FractionalOccupation` is raised now, on the same principle as
+  is unremarkable. Under a cell with smearing it is not, and `Am1Error::FractionalOccupation` is raised, on the same principle as
   the entry above it: a wrong Hessian that looks plausible is worse than no Hessian. See
   [pbc.md](pbc.md#fractional-occupations-are-refused-not-approximated).
 
@@ -168,7 +182,7 @@ The two-centre integrals are evaluated in a local frame with the `z` (or `x`) ax
 internuclear vector, then rotated. The old code built that rotation from a quaternion and, when
 the pair was antiparallel to the reference axis, substituted a **constant** fallback frame:
 
-```rust
+```text
 if qw.val().abs() < 1.0e-7 { qx = S::cst(0.0); /* ... */ }
 ```
 
@@ -197,7 +211,7 @@ axis-aligned and the old branch would have been hit constantly.
 
 ## The dipole operator and an external field (`dipole.rs`)
 
-Three places need the same object, and until 0.2.1 two of them built it separately: the SCF
+Three places need the same object: the SCF
 reports a dipole, the periodic field response differentiates one, and the Born charges and the
 infrared atomic polar tensor differentiate it with respect to nuclear position. A sign or a
 factor of two that disagreed between them would not fail loudly — it would produce a plausible
@@ -233,8 +247,9 @@ reaches the Hessian *only* through the CPHF response. That is why the Hessian un
 checked against finite differences rather than assumed — omit the response term and the result is
 still symmetric, still has sensible eigenvalues, and is still wrong.
 
-Molecules only. `F·R` is unbounded along a periodic direction, so a cell plus a field is an error
-rather than an approximation; the periodic analogue is the clamped-ion `ε_∞` response.
+Under a cell this holds for a field orthogonal to every lattice vector. `F·R` is unbounded along a
+periodic direction, so a component there is an error; the finite field along a periodic direction
+goes through the Berry phase, and the linear response through `ε_∞`. See [pbc.md](pbc.md).
 
 ## Atomic polar tensor and infrared intensities (`ir.rs`)
 
@@ -266,19 +281,17 @@ A_k     = 42.2561 × |∂μ/∂Q_k|²                km/mol, ∂μ/∂Q in D·Å
 
 `42.2561` is `N_A/(12 ε₀ c²)` in those units — a conversion between unit systems of an
 already-computed observable, involving no model quantity, so it uses CODATA. The step *into*
-those units, `1 e = 4.803 D/Å`, does involve one: it divides by the Bohr radius, and this crate's
-Bohr is MOPAC7's `0.529167 Å`. Mixing the two would be a fraction of a percent on every
-intensity — the kind of error that never announces itself.
+those units is `1 e = 4.8032 D/Å`.
 
 ### Rigid-body modes are removed, not labelled
 
-Since 0.2.3 the translation/rotation subspace is **projected out of the mass-weighted Hessian
+The translation/rotation subspace is **projected out of the mass-weighted Hessian
 before it is diagonalized**: an orthonormal basis `Q` of its complement is built, `QᵀH'Q` is
 diagonalized, and every eigenvalue that comes back is a vibration by construction. So
 `frequencies_cm` holds `3N − n_rigid` entries and there is nothing left to filter.
 
-`n_rigid` is the **rank** of the rigid-body span, so a linear molecule gives five and an atom
-three without anything having to decide that the molecule is linear. **Under a cell it is three**:
+`n_rigid` is five for a linear molecule and three for an atom. A molecule counts as linear while no
+atom is more than 0.02 Å off the axis. **Under a cell it is three**:
 a rotation is a symmetry of an isolated molecule and not of a crystal — rotating the contents of
 a cell without rotating the lattice costs energy — so those directions are ordinary vibrations of
 a supercell and projecting them out would delete real modes.
@@ -343,12 +356,10 @@ The stress is `σ_αβ = (1/measure) ∂E/∂ε_αβ` at fixed fractional coordi
 being a volume, area or length according to the periodicity.
 
 Two things NDDO makes harder than a tight-binding method. The two-centre **exchange** integral
-decays as `1/R` and diverges over the image sum at Γ, which k-point sampling fixes and a taper
-stands in for at Γ only. And the long-range Coulomb needs **Ewald summation**, which `ewald`,
-`ewald1d` and `ewald2d` provide for 3D, 1D and 2D cells under tin-foil boundary conditions.
-
-> **Corrected in 0.2.1.** This paragraph said Ewald summation "is not implemented". It shipped in
-> 0.2.0.
+decays only as `1/R`, while a density matrix sampled on `N` k points repeats every `N` cells, so the
+exchange is summed out to half of that repeat at most. And the long-range Coulomb needs **Ewald
+summation**, which `ewald`, `ewald1d` and `ewald2d` provide for 3D, 1D and 2D cells under tin-foil
+boundary conditions.
 
 ### The phased kernel, for DFPT at `q ≠ 0`
 
@@ -414,26 +425,37 @@ Slater-overlap kernel is tabulated, the diatomic overlap is evaluated by Gauss�
 quadrature in prolate-spheroidal coordinates, feeding the same rotation and assembly as the
 analytic path.
 
-**Accuracy of the value.** Against the closed form, the quadrature reproduces `1s|1s` (ζ = 1) to
-`1e-7` and `2s|2s` at a general exponent to `5e-4` — the figures the tests actually assert.
-Earlier documentation claimed `1e-8`, which was never true for the general case. That error sets
-where the energy surface sits for the `n ≥ 4` elements.
+**Accuracy of the value.** The quadrature reproduces the closed forms of `1s|1s` and `2s|2s` to
+`1e-13`, and heats of formation with these elements agree with MOPAC's as closely as the others.
 
-**Accuracy of the derivatives is a separate question, and a better answer.** The derivative is
+**Accuracy of the derivatives.** The derivative is
 taken *through* the quadrature — the quadrature nodes and weights are constants, and the
 integrand is differentiated with the same `Dual`/`Dual2` machinery as everything else — so the
 result is the exact derivative of the quantity actually being used, not an approximation to the
-derivative of the closed form. The quadrature error therefore displaces the surface without
-making the gradient inconsistent with it.
+derivative of the closed form. 
 
 `tests/element_coverage.rs` measures this for all 21 elements: the analytic gradient agrees with
 a finite difference of the full SCF energy to **1e-9 – 1e-7 eV/Bohr**, and the heavy elements are
-no worse than carbon. It is also why molecular dynamics on those elements conserves energy
-despite the value error — conservation depends on the force being the gradient of the reported
-energy, which it is, not on either being exactly right.
+no worse than carbon. 
 
 ## AM1-BCC (`topology.rs`, `bcc.rs`)
 
-Run the SCF for AM1 Mulliken charges, perceive the molecular graph
-(bonds/hybridization/aromaticity), assign atom/bond types, and apply additive bond charge
-corrections to reach AMBER-quality partial charges.
+The charges are AM1 Mulliken charges plus a correction per bond, looked up by the types of its two
+atoms and its own.
+
+1. **Bonds** are read from the distances, by covalent radii.
+2. **Bond orders** follow from valences (`bond_orders.rs`). Every atom may have one of a few, an
+   unusual one at the penalty antechamber gives it, and all assignments with the smallest total
+   penalty are found, by an exact search whose cost grows with the width of the molecule and not its
+   size. Those with the most aromatic rings are kept, then those that leave the fewest bonds without
+   a parameter.
+3. **Atom types** come from evaluating `ATOMTYPE_BCC.DEF` on the result, **bond types** from the rules
+   of antechamber's `bondtype`.
+4. The corrections of all the structures left are **averaged**. The two forms of an enolate are one
+   ion, and its oxygens get one charge.
+
+The mol2 file shows a Lewis structure made from these types. That of an N–O⁻ anion (a hydroxamate) has
+an N=O bond there, with a warning that the formal charges do not add up; the charges are not
+affected.
+
+See [scope.md](scope.md#am1-bcc) for how this compares with antechamber.

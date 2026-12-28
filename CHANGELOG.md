@@ -1,5 +1,88 @@
 # Changelog
 
+## 1.0.0
+
+The set of features is final: no further features will be added. This release is about correct
+numbers. The reference for the molecular methods is MOPAC 23.2.6, and `docs/methods.md` says what
+agrees with it and what does not. Many results differ from 0.2.3's, and where they do 0.2.3 was wrong:
+periodic energies at coarse meshes, open shells, AM1-BCC charges of rings and ions, stresses of
+rotated cells and phonons above all.
+
+### Changed in a way that a program using 0.2.3 may notice
+
+- **Energies.** The physical constants are MOPAC's present ones (CODATA 2018), and beryllium and boron
+  have MOPAC's parameters: boron had no core-core Gaussians (60 to 100 kcal/mol).
+- **The SCF looks for the ground state** and says what it found in `stable`. Radicals, triplets and
+  small gaps take ten to a hundred times as long as one SCF run; `check_stability = false` turns it off.
+- **The exchange never reaches past half the repeat of the sampled density** (`limit_exchange_to_mesh`).
+  A mesh so coarse that a chemical bond would be cut is an error that names the mesh to use.
+- **What used to be ignored or guessed is an error:** an odd number of electrons with multiplicity 1, a
+  charge that is not a number, coincident atoms, a cutoff inside a bond, `realspace_cutoff` and
+  `exchange_cutoff` for a molecule, `pressure` or `stress_tol` without a cell relaxation,
+  `opt_max_iter` without a relaxation, `primitives` with Slater functions, a relaxation of the cell of a
+  charged chain or slab, a response of a metal, phonons from a supercell for an open shell or an odd
+  number of electrons, a comment line in an XYZ file that has lost its cell. The defaults of these
+  arguments are `None` in Python.
+- **An SCF or a response that does not converge is an error** in Python, ASE and on the command line. An
+  optimization reports `termination`, and `converged` is about the optimization.
+- **The dipole of an ion** is about its center of mass, as in MOPAC, not about the origin.
+- **AM1-BCC** types follow antechamber: aromatic cations, guanidinium, exocyclic C=O, amides,
+  phosphonium. The charges do not depend on the order of the atoms or on the run.
+- **`max_image_overlap`** is the largest overlap of an atom's orbitals with its own images, a property of
+  the crystal and not of the cell.
+- **The command line** is one program in Rust and in Python. `charge=` and `multiplicity=` in the comment
+  line of an XYZ file are used unless `--charge` and `--multiplicity` are given, `--pressure` is in
+  Hartree/Bohr^d as documented (it was taken as eV), and options without effect are refused.
+- **Phonons with `eigenvectors=True`** have a fixed phase.
+- **Rust API.** Gone: `AxisConvention`, `SheetConvention`, `KLOPMAN_OHNO_REFERENCE`,
+  `with_klopman_ohno_tail`, `klopman_ohno_strain`, `for_molecule`, `for_molecule_with` and `virial`, which
+  had one meaningful setting or belonged to a lattice sum that was wrong. `analytic_gradient` honours
+  open shells, cutoffs and cells. The minimum Rust version is 1.85.
+- pyo3 is 0.30.
+
+### Fixed
+
+- **SCF.** Closed shells, radicals and triplets converged to excited states up to 224 kcal/mol too high,
+  in a way that depended on the order and the orientation of the atoms. Highly charged cations could be
+  reported converged at a density that was not self-consistent. Accelerator settings were ignored for
+  open shells.
+- **Periodic energies and forces.** Exchange was counted once per copy of the density inside the
+  cutoff (1 to 490 eV at Γ and coarse meshes). The energy depended on which image of an atom was
+  given, lost bonds across a cell longer than the cutoff, and had jumps as atoms moved. The `R⁻³`
+  tail and the charge-dipole sums were not those of the kernel. Under smearing a metallic state was
+  kept above the insulating one.
+- **Stress and cell relaxation** were wrong when the periodic vectors were not along the Cartesian axes
+  of the same number, and a relaxation could turn the cell inside out.
+- **Second derivatives.** DFPT had a wrong exchange kernel at every `q ≠ 0`; the LO-TO term was too small
+  by a factor of 27.2; supercell phonons did not scale the charge; the polarizability, `ε_∞` and Born
+  charges along periodic directions stopped at the cell boundary; linear molecules lost a bending mode;
+  a `multipole_cutoff` left terms out of the Hessian.
+- **Berry phases** were averaged across the branch cut, and differences were wrong in skewed cells.
+- **Divide and conquer** found excited states for separated radicals, accepted settings that are not
+  numbers, returned unconverged results and warned of nothing for a charged cell.
+- **AM1-BCC** as above, and **mol2** files hold a Lewis structure with bond orders of 1, 2 and 3 instead of
+  `am` for a delocalized bond.
+- **ASE.** `calc.set` left old results in place, several methods ignored `field`, `smearing` or
+  `multiplicity`, and `optimize` ignored constraints. A charged cell and a state that is not the lowest
+  are warned of.
+- **Python.** Ctrl-C stops a calculation, and one in a forked child process no longer hangs.
+- **Input.** An absurd atom count aborted the process; a damaged `Lattice=` or `pbc=` silently gave a
+  molecule.
+
+### Added for the checks
+
+- `src/proofs.rs`: nine statements about the integer bookkeeping proven with Kani; `docs/methods.md` lists
+  them with their bounds.
+- 1239 single points of MOPAC 23.2.6, 58 optimized molecules with their frequencies and 383 molecules of
+  antechamber (AmberTools 26) in the test suite.
+
+### Known limits
+
+- Closed shells with a wide gap are not searched for lower states: B₂²⁺, C₂⁴⁺, CB³⁺ and Be₃ come out above
+  MOPAC (`docs/methods.md`).
+- For some sheets with a small gap and no smearing the state found depends on how the lattice vectors
+  are written, by 0.02 to 0.04 eV (`docs/pbc.md`).
+
 ## 0.2.3
 
 ### Added

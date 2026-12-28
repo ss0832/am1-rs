@@ -9,24 +9,13 @@
 //! the heat of formation at a stated geometry, the optimized heat of formation and bond
 //! length, the Koopmans ionization potential, and the Mulliken charges.
 //!
-//! ## The residual disagreement, and why it is not a bug
+//! ## What is left between the two
 //!
-//! Agreement is ~0.03 kcal/mol on a −80 kcal/mol quantity, not zero. That is a constants
-//! choice, not a model error. MOPAC carries two sets of physical constants side by side
-//! (`src/.../conref_C.F90`):
-//!
-//! ```text
-//!                        historical (MOPAC7)     modern (CODATA)
-//!     a0 / Angstrom      0.529167                0.529177210903
-//!     1 au / eV          27.21                   27.211386245988
-//!     1 eV / kcal/mol    23.061                  23.060547830619029
-//! ```
-//!
-//! This crate uses the historical set deliberately, because the AM1 parameters and the
-//! derived `rho` terms were fitted against it (see `src/constants.rs`). Modern MOPAC defaults
-//! to CODATA. The offset that produces is a property of the crate rather than of any one
-//! parameter table, which is what the two cases below demonstrate: AM1 and RM1 — different
-//! parameters, same code — disagree with MOPAC by the same amount in the same direction.
+//! Both programs work in the CODATA 2018 constants, so what remains is the rounding of the
+//! printed reference: a few 1e-4 kcal/mol in a heat of formation. Releases through 0.2.3 used
+//! the constants of MOPAC7 (`a0 = 0.529167`, `1 au = 27.21 eV`, `1 eV = 23.061 kcal/mol`), and
+//! this file accepted the 0.03 kcal/mol that made. `tests/mopac_points.rs` holds the same
+//! comparison for more than a thousand further molecules, run with MOPAC 23.2.6.
 //!
 //! ## What this covers, and what it does not
 //!
@@ -47,52 +36,37 @@
 //! pair of errors survives, and the IP is a single eigenvalue; the full spectrum constrains the
 //! occupied *and* virtual levels simultaneously, and it carries CO₂'s two degenerate pairs
 //! (`π_u` at −18.34, `π_g` at −13.21), which a broken two-centre rotation would split while
-//! leaving `ΔHf` and the HOMO almost unmoved. Measured worst case across all twelve: **0.0022 eV
-//! for AM1, 0.0034 eV for RM1**, both at the deepest level, which is where the constants-set
-//! offset is largest in absolute terms.
+//! leaving `ΔHf` and the HOMO almost unmoved.
 //!
 //! # Why one molecule
 //!
 //! Because that is what MOPAC's public reference set contains for these two methods, and this
 //! was checked rather than assumed: `tests/keywords` holds 61 cases, of which `AM1.mop` and
 //! `RM1.mop` are the only ones selecting these methods, and both are CO₂ at C–O = 1.16 Å. The
-//! rest use MOPAC's default (PM7) or explicitly select MNDO/PM3/PM6/PM7 — `CHARGE.mop` is a bare
-//! carbon atom, `DOUBLET.mop` a cobalt atom, and so on. The `tests/` directory above it is
-//! PM6/PM7 protein work. Widening the oracle therefore means *running* MOPAC, not reading it.
-//!
-//! Frequencies and infrared intensities are not compared for the same reason: the shipped AM1
-//! case does not run `FORCE`, so there is nothing to compare against. Those are validated
-//! instead by finite differences and sum rules in `tests/ir.rs`, which need no external oracle.
+//! rest use MOPAC's default (PM7) or explicitly select MNDO/PM3/PM6/PM7. Widening the oracle means
+//! *running* MOPAC, which is what `tests/mopac_points.rs` records.
 
 use am1_rs::method::NddoMethod;
 use am1_rs::{optimize, run_am1, Am1Options, Am1Parameters, Molecule, OptOptions};
 
-const BOHR_TO_ANGSTROM: f64 = 0.529167;
+use am1_rs::constants::BOHR_TO_ANGSTROM;
 
-/// Bound on the constants-set offset described above. A mis-parsed parameter column moves a
-/// heat of formation by whole kcal/mol, so this separates the two cleanly.
-const HOF_TOLERANCE_KCAL: f64 = 0.06;
+/// Heat of formation, kcal/mol.
+const HOF_TOLERANCE_KCAL: f64 = 1.0e-3;
 
-/// Per-observable tolerances against MOPAC.
-///
-/// The `0.06 kcal/mol` above is an argument about a **constants offset in ΔHf** — the crate uses
-/// MOPAC7's `ev = 27.21` and `a0 = 0.529167` where modern MOPAC defaults to CODATA — and that
-/// argument does not transfer to a charge or a dipole. Each observable gets its own bound, set
-/// from what the comparison actually measures rather than from one number reused.
+/// Per-observable tolerances against MOPAC, set from what the comparison measures.
 mod tolerance {
     /// Mulliken charge, e. A mis-assembled density moves these by hundredths.
-    pub const CHARGE: f64 = 2.0e-3;
+    pub const CHARGE: f64 = 1.0e-4;
     /// Dipole magnitude, Debye.
-    pub const DIPOLE: f64 = 1.0e-2;
+    pub const DIPOLE: f64 = 1.0e-3;
     /// Koopmans ionization potential, eV.
-    pub const IONIZATION: f64 = 1.0e-2;
-    /// Any single molecular-orbital energy, eV. Looser than `IONIZATION` because the deep
-    /// core-like levels near −40 eV carry the constants-set offset amplified by their own
-    /// magnitude: the same relative discrepancy that is 0.0004 eV at the HOMO is 0.001 eV there.
-    /// Set just above the measured worst case, so a real parameter error still fails it.
-    pub const ORBITAL: f64 = 2.0e-2;
+    pub const IONIZATION: f64 = 1.0e-3;
+    /// Any single molecular-orbital energy, eV. The deepest move most with what is left of the
+    /// bond-length difference between two optimizers.
+    pub const ORBITAL: f64 = 5.0e-3;
     /// Optimized bond length, Ångström.
-    pub const BOND: f64 = 2.0e-3;
+    pub const BOND: f64 = 3.0e-4;
 }
 
 fn co2(bond_angstrom: f64) -> Molecule {
@@ -159,8 +133,7 @@ const RM1_CO2: Reference = Reference {
     ],
 };
 
-/// Returns the heat-of-formation offset from MOPAC, so the caller can compare methods.
-fn check(reference: &Reference) -> (f64, f64) {
+fn check(reference: &Reference) {
     let params = Am1Parameters::for_method(reference.method).unwrap();
     let name = reference.method.display_name();
 
@@ -315,8 +288,6 @@ fn check(reference: &Reference) -> (f64, f64) {
         "{name} the two oxygens are inequivalent: {:?}",
         opt.scf.charges
     );
-
-    (d_input, d_opt)
 }
 
 #[test]
@@ -327,28 +298,4 @@ fn am1_reproduces_the_mopac_am1_reference() {
 #[test]
 fn rm1_reproduces_the_mopac_rm1_reference() {
     check(&RM1_CO2);
-}
-
-#[test]
-fn the_residual_offset_is_the_constants_set_not_the_parameters() {
-    // The claim this test defends: the disagreement with modern MOPAC is a property of the
-    // crate's historical constants, so it must be the same for two different parameter sets
-    // running through the same code. If a parameter table were mis-parsed, its offset would
-    // move independently of the other's.
-    let (am1_input, am1_opt) = check(&AM1_CO2);
-    let (rm1_input, rm1_opt) = check(&RM1_CO2);
-
-    eprintln!(
-        "    offsets: AM1 {am1_input:+.5} / {am1_opt:+.5},  RM1 {rm1_input:+.5} / {rm1_opt:+.5} kcal/mol"
-    );
-    assert!(
-        (am1_opt - rm1_opt).abs() < 0.02,
-        "AM1 and RM1 offsets from MOPAC differ by {:.5} kcal/mol; they should track each \
-         other if the cause is the shared constants rather than a parameter table",
-        am1_opt - rm1_opt
-    );
-    assert!(
-        am1_opt.signum() == rm1_opt.signum(),
-        "AM1 and RM1 offsets have opposite signs, which a shared cause would not produce"
-    );
 }

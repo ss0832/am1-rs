@@ -1,13 +1,47 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native AM1 API (atomic units: Hartree, Bohr).
+"""The native interface: numbers in, dictionaries out.
 
-Thin wrapper over the compiled ``am1_rs._native`` extension. Input coordinates are
-Ångström; energies are returned in Hartree (and, for convenience, the heat of formation
-in kcal/mol). This is the raw model surface; the ASE calculator layer converts to eV/Å.
+Coordinates and cell vectors are in **ångström** and cutoffs in **Bohr**. The molecular functions
+return atomic units (Hartree, Bohr), the periodic ones and :func:`divide_conquer` eV and ångström;
+the unit is in the name of every key. :mod:`am1_rs.ase` is the same model behind ASE's calculator
+interface.
+
+Bad input raises ``ValueError`` and a calculation that did not converge does too, with the reason;
+no function returns numbers from an SCF that did not converge. An optimization that ran out of
+steps returns, with ``converged`` false and ``termination`` saying why. Ctrl-C stops a running
+calculation at its next iteration.
+
+**Further settings.** Beyond the arguments in its signature every function takes, by name, the
+settings of the calculation behind it. An unknown one is refused with the list of those there are.
+
+======================================  ==========================================================
+molecules                               ``max_scf``, ``e_tol``, ``p_tol``, ``multipole_cutoff``,
+                                        ``check_stability``; :func:`optimize` also ``max_iter``
+                                        and ``gtol``
+cells                                   ``limit_exchange_to_mesh``, ``ewald``,
+                                        ``klopman_ohno_tail``, ``mixing``, ``diis_history``,
+                                        ``adaptive``, ``check_stability``,
+                                        ``allow_odd_electrons``, ``electric_field``, and
+                                        ``smearing_ev`` and ``unrestricted`` where the signature
+                                        does not have them
+the response of a cell                  those and ``cphf_max_iter``, ``cphf_tol``;
+                                        :func:`phonons`, whose supercell is run like a molecule,
+                                        has no ``mixing``, ``diis_history``, ``adaptive`` or
+                                        ``allow_odd_electrons``; :func:`dfpt` has ``cpscf_…`` in
+                                        its signature in place of ``cphf_…``
+:func:`divide_conquer`                  ``search_states``, ``limit_exchange_to_mesh``, ``ewald``,
+                                        ``klopman_ohno_tail``
+======================================  ==========================================================
+
+They are described with the fields of the same names in the Rust documentation
+(``Am1Options``, ``pbc::PbcOptions``, ``DcOptions``).
 """
 
 from __future__ import annotations
 
+import functools
+import operator
+import warnings
 from typing import Sequence
 
 import numpy as np
@@ -15,41 +49,164 @@ import numpy as np
 from . import _native
 
 
-def constants() -> dict:
-    """The model's unit conversions, as the Rust crate defines them.
+class _Checked:
+    """The compiled module, with a count that is negative or too large for it a ``ValueError``."""
 
-    Deliberately **not** CODATA: the crate uses MOPAC7's ``ev = 27.21`` and ``a0 = 0.529167``
-    throughout, which is what makes its heats of formation comparable with MOPAC's. Anything on
-    this side that converts between the crate's units should take the factor from here rather
-    than write it down, so the two cannot drift apart.
+    def __getattr__(self, name: str):
+        function = getattr(_native, name)
 
-    Keys: ``hartree_to_ev``, ``ev_to_hartree``, ``angstrom_to_bohr``, ``bohr_to_angstrom``,
-    ``ev_to_kcal``, ``kcal_to_ev``, ``au_dipole_to_debye``.
-    """
-    return _native.constants()
+        @functools.wraps(function)
+        def call(*args, **kwargs):
+            try:
+                return function(*args, **kwargs)
+            except OverflowError as exc:
+                bad = [k for k, v in kwargs.items() if isinstance(v, int) and not 0 <= v < 2**63]
+                name = " and ".join(bad) or "a count"
+                raise ValueError(f"{name} is negative or far too large: {exc}") from None
+
+        return call
+
+
+_rust = _Checked()
+
+
+def _numbers(value, name: str) -> np.ndarray:
+    """An array of real numbers, refusing what numpy would drop on the way to one."""
+    if np.ma.is_masked(value):
+        raise ValueError(f"{name} has masked entries")
+    if np.iscomplexobj(value):
+        raise ValueError(f"{name} must be real numbers, not complex ones")
+    return np.asarray(value, dtype=float)
 
 
 def _as_lists(numbers, positions):
-    numbers = [int(z) for z in np.asarray(numbers).reshape(-1)]
-    positions = np.asarray(positions, dtype=float).reshape(len(numbers), 3).tolist()
-    return numbers, positions
+    """Atomic numbers and positions as plain lists, exactly as they were given.
+
+    Nothing is reshaped: a transposed ``(3, N)`` array has the right number of entries and is a
+    different molecule.
+    """
+    if np.ma.is_masked(numbers):
+        raise ValueError("numbers has masked entries")
+    z = np.asarray(numbers)
+    if z.ndim != 1:
+        raise ValueError(f"numbers must be one-dimensional, got shape {z.shape}")
+    whole = z.astype(np.int64, copy=False) if z.dtype.kind in "iu" else None
+    if whole is None:
+        as_float = z.astype(float)
+        if z.dtype.kind == "b" or not np.all(as_float == np.rint(as_float)):
+            raise ValueError("numbers must be atomic numbers, whole numbers from 1 on")
+        whole = np.rint(as_float).astype(np.int64)
+    if whole.size and not (1 <= whole.min() and whole.max() <= 118):
+        raise ValueError("numbers must be atomic numbers from 1 to 118")
+    p = _numbers(positions, "positions")
+    if p.size == 0 and whole.size == 0:
+        p = p.reshape(0, 3)
+    if p.shape != (whole.size, 3):
+        raise ValueError(
+            f"positions must have shape ({whole.size}, 3) for {whole.size} atoms, got {p.shape}"
+        )
+    return whole.tolist(), p.tolist()
+
+
+def _three(value, name: str):
+    """Three numbers as a plain list."""
+    v = _numbers(value, name)
+    if v.shape != (3,):
+        raise ValueError(f"{name} must have three components, got shape {v.shape}")
+    return v.tolist()
 
 
 def _field(electric_field):
-    """Normalize an external field argument to a plain 3-list, or ``None``.
+    """An external field as a plain list, or ``None``. **Atomic units** (Hartree per e·Bohr)."""
+    return None if electric_field is None else _three(electric_field, "electric_field")
 
-    The field is in **atomic units** (Hartree per e·Bohr) throughout this module, matching every
-    other quantity here. The ASE layer takes V/Å and converts at its own boundary.
+
+def _counts(value, name: str) -> tuple[int, int, int]:
+    """Three whole numbers, each at least one: a k mesh or a supercell."""
+    try:
+        n = tuple(operator.index(v) for v in value)
+    except TypeError:
+        raise ValueError(f"{name} must be three whole numbers, got {value!r}") from None
+    if len(n) != 3 or min(n) < 1:
+        raise ValueError(f"{name} must be three whole numbers of at least 1, got {value!r}")
+    return n
+
+
+def _warn_if_saddle(result: dict) -> dict:
+    if not result["reference_stable"]:
+        warnings.warn(
+            "this supercell has an electronic state below the one in which every primitive cell "
+            "is alike; the force constants are those of the symmetric state, a saddle point. "
+            "Compare a larger supercell",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return result
+
+
+def _q_points(q_points):
+    """Wavevectors as a list of three-component lists; a single one may be given bare."""
+    q = _numbers(q_points, "q_points")
+    if q.shape == (3,):
+        q = q.reshape(1, 3)
+    if q.ndim != 2 or q.shape[1] != 3:
+        raise ValueError(f"q_points must have shape (M, 3), got {q.shape}")
+    return q.tolist()
+
+
+def _cell_and_pbc(cell, pbc):
+    """Three lattice vectors as rows and three flags; one flag stands for all three."""
+    c = _numbers(cell, "cell")
+    if c.shape != (3, 3):
+        raise ValueError(f"cell must be three lattice vectors as rows, got shape {c.shape}")
+    flags = np.asarray(pbc)
+    if flags.ndim == 0:
+        flags = np.repeat(flags, 3)
+    if flags.shape != (3,):
+        raise ValueError(f"pbc must be one flag or three, got shape {flags.shape}")
+    # Every text is true, "none" and "F" included.
+    if flags.dtype.kind not in "biu" or not np.isin(flags, (0, 1)).all():
+        raise ValueError(f"pbc must be True or False, or three of them, got {pbc!r}")
+    return c.tolist(), [bool(x) for x in flags]
+
+
+def constants() -> dict:
+    """The model's unit conversions, as the Rust crate defines them.
+
+    They are the CODATA 2018 values that MOPAC uses, to the digit. Anything on this side that
+    converts between the crate's units should take the factor from here rather than write it down,
+    so the two cannot drift apart.
+
+    Keys: ``hartree_to_ev``, ``ev_to_hartree``, ``angstrom_to_bohr``, ``bohr_to_angstrom``,
+    ``ev_to_kcal``, ``kcal_to_ev``, ``au_dipole_to_debye``; and for infrared intensities
+    ``ir_intensity_km_per_mol`` (from D²/(Å²·amu)) and ``e_to_debye_per_angstrom``.
     """
-    if electric_field is None:
-        return None
-    f = np.asarray(electric_field, dtype=float).reshape(-1)
-    if f.size != 3:
-        raise ValueError(f"electric_field must have three components, got {f.size}")
-    return f.tolist()
+    return _rust.constants()
 
 
-def single_point(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None) -> dict:
+def polarization_difference(before: dict, after: dict) -> list[float]:
+    """``after − before`` for two results of :func:`polarization`, on the branch nearest zero.
+
+    A polarization is defined modulo the ``quantum``, so the plain difference of two of them is
+    off by a multiple of it whenever they come out on different branches. This removes it; the
+    change has to be smaller than half a quantum along every lattice direction.
+    """
+    delta = np.asarray(after["polarization"]) - np.asarray(before["polarization"])
+    quanta = np.asarray(before["quantum"])
+    return (delta - np.rint(np.linalg.solve(quanta.T, delta)) @ quanta).tolist()
+
+
+
+def single_point(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    **settings,
+) -> dict:
     """Single-point energy and properties.
 
     Parameters
@@ -72,8 +229,7 @@ def single_point(numbers: Sequence[int], positions, charge: float = 0.0, multipl
         for an element the chosen method does not parameterize is an error naming both.
     electric_field : array-like of three floats, or None
         Uniform external electric field in **atomic units** (Hartree per e·Bohr). The energy
-        becomes ``E = E₀ − μ·F`` with the model's own dipole. **Molecules only**: a periodic cell
-        with a field is an error, because ``F·R`` is unbounded along a periodic direction.
+        becomes ``E = E₀ − μ·F`` with the model's own dipole.
 
     Returns
     -------
@@ -88,16 +244,36 @@ def single_point(numbers: Sequence[int], positions, charge: float = 0.0, multipl
         ``dipole_debye`` (list[float]) — dipole vector [x, y, z] in Debye;
         ``homo_ev``, ``lumo_ev`` (float or None) — frontier orbital energies, eV;
         ``homo_beta_ev``, ``lumo_beta_ev`` (float or None) — the β channel, unrestricted only;
-        ``converged`` (bool) — whether the SCF converged;
+        ``dipole_magnitude`` (float) — its length, Debye;
+        ``unrestricted`` (bool), ``iterations`` (int), ``converged`` (bool, always true);
+        ``stable`` (bool or None) — whether the state was checked to be a minimum: no small change
+        of its orbitals lowers the energy, among states of its kind (a restricted singlet is not
+        tested against an unrestricted one). ``None`` if ``check_stability`` was off;
         ``method`` (str) — the parameterization actually used.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.single_point(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field)
+    return _rust.single_point(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
-def gradient(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None) -> dict:
+def gradient(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    **settings,
+) -> dict:
     """Energy and analytic nuclear gradient.
 
     Coordinates in **Ångström**; see :func:`single_point` for the keyword arguments.
@@ -108,18 +284,23 @@ def gradient(numbers: Sequence[int], positions, charge: float = 0.0, multiplicit
 
     Returns
     -------
-    dict with keys:
-        ``energy_hartree`` (float), ``energy_ev`` (float) — total energy;
-        ``heat_of_formation_kcal`` (float);
+    dict with the keys of :func:`single_point` and:
         ``gradient_hartree_per_bohr`` (list[[float, float, float]]) — dE/dR in atomic units;
         ``gradient_ev_per_angstrom`` (list[[float, float, float]]) — dE/dR in eV/Å (forces = −gradient);
-        ``charges`` (list[float]), ``dipole_debye`` (list[float]), ``converged`` (bool), ``method`` (str).
+        ``max_gradient_hartree_per_bohr`` (float) — the largest component.
 
     With ``electric_field`` the force on atom ``a`` gains ``+Q_a F``; see :func:`single_point`.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.gradient(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field)
+    return _rust.gradient(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
@@ -135,12 +316,13 @@ def pbc_point(
     smearing_ev: float = 0.0,
     realspace_cutoff: float = 40.0,
     exchange_cutoff: float = 20.0,
-    method: str = "am1",
-    e_tol: float = 1.0e-8,
-    p_tol: float = 1.0e-7,
+    method: str = 'am1',
+    e_tol: float = 1e-08,
+    p_tol: float = 1e-07,
     max_scf: int = 300,
     mixing: float = 0.3,
     electric_field=None,
+    **settings,
 ) -> dict:
     """Periodic single point: energy, analytic forces and analytic stress.
 
@@ -173,8 +355,9 @@ def pbc_point(
     exchange_cutoff : float
         Distance, in **Bohr**, over which the two-centre exchange is tapered off. See
         ``docs/pbc.md``: NDDO exchange decays only as fast as the density matrix it contracts,
-        which at Γ does not decay at all, so this truncation is a documented approximation
-        rather than a convergence parameter you can ignore.
+        which at Γ does not decay at all. The exchange is also never summed beyond half the
+        distance over which the sampled density repeats (``limit_exchange_to_mesh``), so with a
+        small cell the k mesh decides; a mesh whose limit would cut a bond is refused.
     e_tol, p_tol : float
         SCF convergence thresholds on the energy change (eV) and the density RMS change. The
         defaults are chosen for dynamics, where the geometry moves every step. **Tighten them
@@ -189,45 +372,47 @@ def pbc_point(
     Returns
     -------
     dict with keys:
-        ``energy_ev`` (float) — total energy per cell, eV;
+        ``energy_ev``, ``energy_hartree`` (float) — total energy per cell;
+        ``electronic_ev``, ``core_ev``, ``band_energy_ev`` (float) — its parts, and the sum of the
+        occupied band energies;
         ``free_energy_ev`` (float) — E − TS, the quantity whose derivative is the force;
         ``forces_ev_per_angstrom`` (list[[float, float, float]]);
         ``stress_voigt`` (list[float]) — the six Voigt components ``[xx, yy, zz, yz, xz, xy]``,
         in eV/Å³ for a 3D cell (ASE's convention), eV/Å² for a slab and eV/Å for a chain,
         since the periodic measure is an area or a length there;
         ``stress_matrix`` (list[list[float]]) — the same tensor in full 3×3 form;
+        ``stress_voigt_ev_per_bohr`` (list[float]) — the same in eV/Bohr^d;
+        ``max_gradient_ev_per_bohr`` (float) — the largest force component;
         ``charges`` (list[float]) — Mulliken charges, e;
         ``fermi_energy_ev``, ``entropy_ev`` (float);
         ``k_points`` (int) — number of k-points actually sampled after folding;
-        ``iterations`` (int), ``n_periodic`` (int);
-        ``max_image_overlap`` (float) — the largest |S_μν(T)| over non-zero translations. NDDO
-        *assumes* an orthonormal AO basis, so this is the size of the assumption's own error;
-        above roughly 0.4 the cell is too small for the model to be meaningful.
+        ``iterations`` (int), ``n_periodic`` (int), ``unrestricted`` (bool), ``method`` (str);
+        ``stable`` (bool or None) — see :func:`single_point`;
+        ``charged_cell_warning`` (str or None) — what a net charge per cell does to the energy;
+        ``max_image_overlap`` (float) — the largest overlap of an orbital of any atom with one of
+        the atom's own periodic images, for which NDDO assumes none. See ``docs/pbc.md``.
     """
     n, p = _as_lists(numbers, positions)
-    cell = np.asarray(cell, dtype=float).reshape(3, 3).tolist()
-    pbc = [bool(x) for x in np.asarray(pbc).reshape(-1)]
-    if len(pbc) == 1:
-        pbc = pbc * 3
-    kpts = tuple(int(k) for k in kpts)
-    return _native.pbc_point(
+    cell, pbc = _cell_and_pbc(cell, pbc)
+    return _rust.pbc_point(
         n,
         p,
         cell,
         pbc,
-        kpts,
-        float(charge),
-        int(multiplicity),
-        bool(unrestricted),
-        float(smearing_ev),
-        float(realspace_cutoff),
-        float(exchange_cutoff),
-        method,
-        float(e_tol),
-        float(p_tol),
-        int(max_scf),
-        float(mixing),
-        _field(electric_field),
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        unrestricted=unrestricted,
+        smearing_ev=smearing_ev,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        method=method,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        mixing=mixing,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
@@ -237,12 +422,12 @@ def divide_conquer(
     charge: float = 0.0,
     multiplicity: int = 1,
     reference: str = "auto",
-    method: str = "am1",
+    method: str = 'am1',
     core_size: int = 12,
     buffer_radius: float = 11.0,
     smearing_ev: float = 0.05,
-    e_tol: float = 1.0e-7,
-    p_tol: float = 1.0e-6,
+    e_tol: float = 1e-07,
+    p_tol: float = 1e-06,
     max_scf: int = 300,
     mixing: float = 0.4,
     gap_warn_ev: float = 0.5,
@@ -251,11 +436,12 @@ def divide_conquer(
     electric_field=None,
     cell=None,
     pbc=None,
-    realspace_cutoff: float = 40.0,
-    exchange_cutoff: float = 20.0,
+    realspace_cutoff: float | None = None,
+    exchange_cutoff: float | None = None,
     optimize: bool = False,
-    opt_max_iter: int = 200,
-    opt_gtol: float = 1.0e-3,
+    opt_max_iter: int | None = None,
+    opt_gtol: float | None = None,
+    **settings,
 ) -> dict:
     """Divide-and-conquer SCF for large systems. Returns eV / Å.
 
@@ -272,9 +458,9 @@ def divide_conquer(
         buffer around each one is then a larger fraction of the work.
     buffer_radius : float
         In **Bohr**. The method's one physical parameter: the distance beyond which the density
-        matrix is taken to vanish. Increasing it drives the answer monotonically to the full SCF,
-        and a buffer covering the whole molecule reproduces it exactly. Increase it until the
-        property you care about stops moving.
+        matrix is taken to vanish. Increasing it drives the answer towards the full SCF, though
+        not monotonically, and a buffer covering the whole molecule reproduces it exactly.
+        Increase it until the property you care about stops moving.
     smearing_ev : float
         Fermi–Dirac width kT, eV, for the common chemical potential. Zero selects sharp aufbau
         filling. A small non-zero value is the default and is not merely defensive: each level
@@ -296,34 +482,39 @@ def divide_conquer(
         pair, where the relaxation takes cell and pressure arguments a single point has no use
         for and returns a stress a single point does not have.
     opt_max_iter, opt_gtol : int, float
-        Relaxation step limit, and convergence on the largest gradient component in eV/Bohr.
+        Relaxation step limit (default 200), and convergence on the largest gradient component in
+        eV/Bohr (default 1e-3). Only with ``optimize``.
     multipole_cutoff : float or None
-        Separation in **Bohr** beyond which a pair's electrostatics is treated as an atomic
-        monopole instead of the full multipole block. ``None`` (default) keeps every pair exact,
+        Separation in **Bohr**, at least 12, beyond which a pair interacts only through its atomic
+        monopoles, without dipoles, exchange or resonance. ``None`` (default) keeps every pair exact,
         which is what every validated number in this crate was produced against; setting it is an
-        explicit accuracy-for-speed trade whose error falls as ``(d/R)²``. See ``tests/farfield.rs``,
-        which measures both sides of it.
+        explicit accuracy-for-speed trade. Molecules only.
+    realspace_cutoff, exchange_cutoff : float or None
+        In **Bohr**, 40 and 20 by default. Only with a cell.
 
     Returns
     -------
     dict with keys:
         ``energy_ev``, ``energy_hartree``, ``free_energy_ev``, ``heat_of_formation_kcal``;
-        ``forces_ev_per_angstrom`` (when ``forces``); ``charges`` (Mulliken, e);
+        ``electronic_ev``, ``core_ev``, ``positions_angstrom``;
+        ``forces_ev_per_angstrom`` (when ``forces``), and under a cell the stress as in
+        :func:`pbc_point`; ``charges`` (Mulliken, e);
         ``fermi_energy_ev``, ``fermi_energies_ev`` (one per spin channel), ``entropy_ev``;
-        ``homo_lumo_gap_ev``, ``small_gap_warning`` (str or None);
+        ``homo_lumo_gap_ev``, ``small_gap_warning`` and ``charged_cell_warning`` (str or None);
         ``subsystems``, ``largest_subsystem_aos``, ``diagonalization_work`` (``Σ n_α³``),
         ``coulomb_work``, ``exchange_work``, ``retained_density_blocks``,
         ``diis_pattern_elements`` and ``dense_triangle_elements`` (the DIIS history's memory, and
         what it would have been dense — linear against quadratic), ``iterations``,
-        ``unrestricted``, ``method``.
+        ``residual`` (of the density), ``unrestricted``, ``method``;
+        with ``optimize``: ``opt_converged``, ``opt_iterations``, ``opt_termination`` (str),
+        ``max_force_ev_per_bohr``.
 
     Notes
     -----
     **What is linear and what is not.** The diagonalization, the two-centre exchange and the DIIS
     history are linear in the number of atoms; the two-centre **Coulomb** sum is not, and stays
     quadratic. NDDO's two-centre integrals decay as ``1/R``, so they cannot be dropped by distance
-    without changing the answer — ``multipole_cutoff`` simplifies their *shape* rather than
-    dropping them, which lowers the prefactor without touching the exponent. The counters above
+    without changing the answer — ``multipole_cutoff`` keeps their monopole part, which lowers the prefactor without touching the exponent. The counters above
     are returned so this can be checked rather than believed. See ``docs/divide-conquer.md``.
 
     The gradient is the Hellmann–Feynman gradient at the divide-and-conquer density. That is the
@@ -346,31 +537,32 @@ def divide_conquer(
         )
     if cell is not None:
         cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.divide_conquer(
+    return _rust.divide_conquer(
         n,
         p,
-        float(charge),
-        int(multiplicity),
-        reference,
-        method,
-        int(core_size),
-        float(buffer_radius),
-        float(smearing_ev),
-        float(e_tol),
-        float(p_tol),
-        int(max_scf),
-        float(mixing),
-        float(gap_warn_ev),
-        bool(forces),
-        None if multipole_cutoff is None else float(multipole_cutoff),
-        _field(electric_field),
-        cell,
-        pbc,
-        float(realspace_cutoff),
-        float(exchange_cutoff),
-        bool(optimize),
-        int(opt_max_iter),
-        float(opt_gtol),
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        core_size=core_size,
+        buffer_radius=buffer_radius,
+        smearing_ev=smearing_ev,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        mixing=mixing,
+        gap_warn_ev=gap_warn_ev,
+        forces=forces,
+        multipole_cutoff=multipole_cutoff,
+        electric_field=_field(electric_field),
+        cell=cell,
+        pbc=pbc,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        optimize=optimize,
+        opt_max_iter=opt_max_iter,
+        opt_gtol=opt_gtol,
+        **settings,
     )
 
 
@@ -379,18 +571,19 @@ def phonons(
     positions,
     cell,
     pbc,
-    supercell=(2, 2, 2),
+    supercell=None,
     q_points=None,
     charge: float = 0.0,
     multiplicity: int = 1,
-    method: str = "am1",
+    method: str = 'am1',
     realspace_cutoff: float = 40.0,
     exchange_cutoff: float = 20.0,
-    e_tol: float = 1.0e-10,
-    p_tol: float = 1.0e-9,
+    e_tol: float = 1e-10,
+    p_tol: float = 1e-09,
     max_scf: int = 500,
     enforce_acoustic_sum_rule: bool = True,
     eigenvectors: bool = False,
+    **settings,
 ) -> dict:
     """Phonon frequencies of a periodic system, via supercell force constants.
 
@@ -403,7 +596,8 @@ def phonons(
     Parameters
     ----------
     supercell : tuple of three int
-        How many primitive cells along each axis. **This is the convergence knob**, and it
+        How many primitive cells along each axis; ``None`` is 2 along each periodic axis and 1
+        along the others, where nothing else is accepted. **This is the convergence knob**, and it
         controls two things at once: how far ``Φ(T)`` is resolved before truncation, and — since
         Γ on an ``n``-fold supercell is the primitive cell at ``n`` k-points — the k-sampling of
         the electronic structure underneath. Increase it until the frequencies you care about
@@ -430,7 +624,12 @@ def phonons(
         negative values denote imaginary modes (the structure is not a minimum along them);
         ``commensurate_q`` — the q this supercell is exact at;
         ``acoustic_sum_rule_error_before``, ``acoustic_sum_rule_error`` — eV/Bohr²;
-        ``supercell``, ``method``.
+        ``transpose_asymmetry_before``, ``transpose_asymmetry`` — eV/Bohr², the other sum rule:
+        ``Φ(T)`` against the transpose of ``Φ(−T)``;
+        ``reference_stable`` — ``False``, with a ``RuntimeWarning``, when the supercell has an
+        electronic state below the one in which every primitive cell is alike: the force constants
+        are those of the symmetric state, a saddle point. Compare a larger supercell;
+        ``supercell``, ``charged_cell_warning`` (str or None), ``method``.
 
     With ``eigenvectors=True``, four more keys, each ``[n_q][3N][3N]`` real nested lists — the
     real and imaginary halves of two *different* conventions:
@@ -445,9 +644,10 @@ def phonons(
         light atom is right; scale it yourself.
 
     **Columns are modes** in both, matching ``frequencies_cm``: mode ``k`` at q index ``iq`` is
-    ``[iq][:][k]``, and its three components per atom run x, y, z. Complex because away from Γ
-    the pattern carries a Bloch phase from cell to cell — the imaginary part is that phase, not
-    numerical noise. To recombine::
+    ``[iq][:][k]``, and its three components per atom run x, y, z. Complex because the pattern
+    carries a Bloch phase from cell to cell. At a ``q`` equal to its own negative (Γ and the zone
+    boundary points) there is none, and the vectors are real; elsewhere the largest component of
+    each is made real and positive. To recombine::
 
         e = np.asarray(r["polarization_re"]) + 1j * np.asarray(r["polarization_im"])
 
@@ -459,38 +659,44 @@ def phonons(
     crystal they are not. Acoustic branches and non-polar systems are unaffected.
 
     It is available: :func:`lo_to_frequencies` adds the term from :func:`born_charges` and
-    :func:`dielectric`, both of which this version *does* compute. (An earlier version of this
-    note said it did not — that was already wrong in 0.2.0.) See ``docs/pbc.md``.
+    :func:`dielectric`. See ``docs/pbc.md``.
     """
     n, p = _as_lists(numbers, positions)
-    cell = np.asarray(cell, dtype=float).reshape(3, 3).tolist()
-    pbc = [bool(x) for x in np.asarray(pbc).reshape(-1)]
-    if len(pbc) == 1:
-        pbc = pbc * 3
-    supercell = tuple(int(s) for s in supercell)
-    if q_points is not None:
-        q_points = np.asarray(q_points, dtype=float).reshape(-1, 3).tolist()
-    return _native.phonons(
+    cell, pbc = _cell_and_pbc(cell, pbc)
+    if supercell is None:
+        supercell = tuple(2 if periodic else 1 for periodic in pbc)
+    result = _rust.phonons(
         n,
         p,
         cell,
         pbc,
-        supercell,
-        q_points,
-        float(charge),
-        int(multiplicity),
-        method,
-        float(realspace_cutoff),
-        float(exchange_cutoff),
-        float(e_tol),
-        float(p_tol),
-        int(max_scf),
-        bool(enforce_acoustic_sum_rule),
-        bool(eigenvectors),
+        supercell=_counts(supercell, "supercell"),
+        q_points=None if q_points is None else _q_points(q_points),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        enforce_acoustic_sum_rule=enforce_acoustic_sum_rule,
+        eigenvectors=eigenvectors,
+        **settings,
     )
+    return _warn_if_saddle(result)
 
 
-def optimize(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None) -> dict:
+def optimize(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    **settings,
+) -> dict:
     """L-BFGS geometry optimization on the analytic gradient.
 
     Coordinates in **Ångström**; see :func:`single_point` for the keyword arguments.
@@ -500,15 +706,36 @@ def optimize(numbers: Sequence[int], positions, charge: float = 0.0, multiplicit
     dict with keys:
         ``positions_angstrom`` (list[[float, float, float]]) — optimized geometry, Å;
         ``energy_hartree`` (float), ``heat_of_formation_kcal`` (float) — at the optimized geometry;
-        ``converged`` (bool), ``iterations`` (int).
+        ``converged`` (bool), ``iterations`` (int), ``termination`` (str) — whether every criterion
+        was met, after how many steps, and otherwise why it stopped. The steps may be changed
+        with ``max_iter`` (200) and the criterion with ``gtol`` (largest gradient component,
+        eV/Bohr);
+        ``max_gradient_ev_per_bohr`` (float), ``scf_iterations`` (int), and the rest of what
+        :func:`single_point` returns, at the optimized geometry.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.optimize(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field)
+    return _rust.optimize(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
-def orbitals(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None) -> dict:
+def orbitals(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    **settings,
+) -> dict:
     """Orbital energies, coefficients and occupations — the wavefunction as numbers.
 
     Coordinates in **Ångström**; see :func:`single_point` for the keyword arguments.
@@ -523,7 +750,7 @@ def orbitals(numbers: Sequence[int], positions, charge: float = 0.0, multiplicit
         ``ao_labels`` (list[(int, str)]) — the atom index and shell label (``"s"``, ``"px"``,
         ``"py"``, ``"pz"``) of each row, so a coefficient can be identified without rebuilding
         the basis;
-        ``unrestricted`` (bool), and for an unrestricted run ``beta_energies_hartree``,
+        ``unrestricted`` (bool), ``stable`` (see :func:`single_point`), and for an unrestricted run ``beta_energies_hartree``,
         ``beta_energies_ev``, ``beta_coefficients``, ``beta_n_occupied``, ``homo_beta_ev``,
         ``lumo_beta_ev``.
 
@@ -533,12 +760,31 @@ def orbitals(numbers: Sequence[int], positions, charge: float = 0.0, multiplicit
     orthogonalized basis rather than in the raw Slater functions. See :func:`molden`.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.orbitals(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field)
+    return _rust.orbitals(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
-def molden(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, basis: str = "gto", primitives: int = 6, deorthogonalize: bool = True) -> str:
+def molden(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    basis: str = "gto",
+    primitives: int | None = None,
+    deorthogonalize: bool = True,
+    **settings,
+) -> str:
     """The wavefunction as a **Molden**-format string.
 
     Coordinates in **Ångström**; see :func:`single_point` for the keyword arguments. Write the
@@ -573,27 +819,50 @@ def molden(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity:
 
     NDDO **assumes** an orthonormal AO basis — its working equations have no overlap matrix — so
     its coefficients are in an implicitly orthogonalized (Löwdin) basis while the functions the
-    file lists are the raw, non-orthogonal ones. Since 0.2.3 the two are reconciled rather than
-    apologized for: ``deorthogonalize`` transforms the coefficients by ``S^{-1/2}`` so they
+    file lists are the raw, non-orthogonal ones. The two are reconciled: ``deorthogonalize`` transforms the coefficients by ``S^{-1/2}`` so they
     belong to the basis the file declares. Pass ``deorthogonalize=False`` for the 0.2.2
     behaviour, which is what most other NDDO codes emit.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.molden(
+    return _rust.molden(
         n,
         p,
-        float(charge),
-        int(multiplicity),
-        reference,
-        method,
-        _field(electric_field),
-        str(basis),
-        int(primitives),
-        bool(deorthogonalize),
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        basis=basis,
+        primitives=primitives,
+        deorthogonalize=deorthogonalize,
+        **settings,
     )
 
 
-def pbc_optimize(numbers: Sequence[int], positions, cell, pbc, kpts=(1, 1, 1), charge: float = 0.0, multiplicity: int = 1, unrestricted: bool = False, method: str = "am1", smearing_ev: float = 0.0, realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-8, p_tol: float = 1.0e-7, max_scf: int = 300, relax_cell: bool = False, pressure: float = 0.0, max_iter: int = 200, gtol: float = 1.0e-3, stress_tol: float = 1.0e-5, electric_field=None) -> dict:
+def pbc_optimize(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(1, 1, 1),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    unrestricted: bool = False,
+    method: str = 'am1',
+    smearing_ev: float = 0.0,
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-08,
+    p_tol: float = 1e-07,
+    max_scf: int = 300,
+    relax_cell: bool = False,
+    pressure: float = 0.0,
+    max_iter: int = 200,
+    gtol: float = 0.001,
+    stress_tol: float | None = None,
+    electric_field=None,
+    **settings,
+) -> dict:
     """**L-BFGS geometry optimization under periodic boundary conditions.**
 
     The periodic counterpart of :func:`optimize`. Relaxes the atoms against the k-point forces
@@ -601,7 +870,7 @@ def pbc_optimize(numbers: Sequence[int], positions, cell, pbc, kpts=(1, 1, 1), c
     vectors in **Ångström**, energies in eV, forces in eV/Å.
 
     ``pressure`` is a target in eV per Bohr^d (``d`` = number of periodic directions): the
-    enthalpy ``E + PΩ`` is what gets minimized. It does nothing without ``relax_cell``.
+    enthalpy ``E + PΩ`` is what gets minimized. It needs ``relax_cell``.
 
     Returns
     -------
@@ -624,36 +893,48 @@ def pbc_optimize(numbers: Sequence[int], positions, cell, pbc, kpts=(1, 1, 1), c
     direction and a chain's two transverse directions are frozen by construction rather than by
     an option. Convergence is on the physical quantities — the largest Cartesian force against
     ``gtol`` and, with ``relax_cell``, the largest free component of ``σ + P I`` against
-    ``stress_tol``.
+    ``stress_tol`` (default 1e-5 eV/Bohr^d; only with ``relax_cell``).
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.pbc_optimize(
+    return _rust.pbc_optimize(
         n,
         p,
         cell,
         pbc,
-        tuple(int(k) for k in kpts),
-        float(charge),
-        int(multiplicity),
-        bool(unrestricted),
-        method,
-        float(smearing_ev),
-        float(realspace_cutoff),
-        float(exchange_cutoff),
-        float(e_tol),
-        float(p_tol),
-        int(max_scf),
-        bool(relax_cell),
-        float(pressure),
-        int(max_iter),
-        float(gtol),
-        float(stress_tol),
-        _field(electric_field),
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        unrestricted=unrestricted,
+        method=method,
+        smearing_ev=smearing_ev,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        relax_cell=relax_cell,
+        pressure=pressure,
+        max_iter=max_iter,
+        gtol=gtol,
+        stress_tol=stress_tol,
+        electric_field=_field(electric_field),
+        **settings,
     )
 
 
-def ir_spectrum(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, cphf_max_iter: int | None = None, cphf_tol: float | None = None) -> dict:
+def ir_spectrum(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """Infrared spectrum: the atomic polar tensor and the mode-resolved intensities.
 
     **Expensive** — this solves the CPHF equations, i.e. it costs an analytic Hessian. It is a
@@ -669,13 +950,18 @@ def ir_spectrum(numbers: Sequence[int], positions, charge: float = 0.0, multipli
         ``frequencies_cm`` (list[float]) — harmonic frequencies, cm⁻¹, ascending;
         ``intensities_km_per_mol`` (list[float]) — one per mode;
         ``mode_dipole_derivatives`` (list[list[float]]) — the dense per-mode tensor
-        ``∂μ_α/∂Q_k``, 3 by 3N, in D·Å⁻¹·amu^(−1/2). The intensity discards the transition
+        ``∂μ_α/∂Q_k``, 3 by the number of modes, in D·Å⁻¹·amu^(−1/2). The intensity discards the transition
         dipole's *direction*; this keeps it, which is what a polarized measurement sees;
         ``modes`` (list[list[float]]) — mass-weighted normal modes, columns are modes;
-        ``translation_rotation_overlap`` (list[float]) — each mode's overlap with the rigid-body
-        subspace, 0…1. Use it to tell vibrations from translations and rotations: a linear
-        molecule has five rigid-body modes, not six, and this reports that rather than assuming
-        ``3N − 6``;
+        ``rigid_body_count`` (int) — how many translations and rotations were projected out before
+        the diagonalization: 6, 5 for a linear molecule, 3 for an atom, and fewer rotations in an
+        electric field. The lists above hold the vibrations only, ``3N − rigid_body_count``;
+        ``rigid_body_frequencies_cm`` (list[float]) — the curvature along each removed direction,
+        which is zero at a stationary point and nowhere else;
+        ``translation_rotation_overlap`` (list[float]) — what is left of the rigid-body motions in
+        each mode: zero;
+        ``all_frequencies_cm``, ``all_eigenvalues`` (list[float]) — the spectrum without the
+        projection, ``3N`` long;
         ``vibrational_modes`` (list[int]) — indices whose overlap is below 0.5.
 
     Notes
@@ -685,14 +971,37 @@ def ir_spectrum(numbers: Sequence[int], positions, charge: float = 0.0, multipli
     independent ways.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.ir_spectrum(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field),
-        None if cphf_max_iter is None else int(cphf_max_iter),
-        None if cphf_tol is None else float(cphf_tol),
+    return _rust.ir_spectrum(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def vibrations(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, hessian: bool = True, frequencies: bool = True, ir: bool = True, orbital_response: bool = False, response_density: bool = False, cphf_max_iter: int | None = None, cphf_tol: float | None = None) -> dict:
+def vibrations(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    hessian: bool = True,
+    frequencies: bool = True,
+    ir: bool = True,
+    orbital_response: bool = False,
+    response_density: bool = False,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """The whole vibrational group from **one** SCF and one CPHF solve.
 
     :func:`hessian`, :func:`frequencies`, :func:`ir_spectrum`, :func:`dipole_derivatives` and
@@ -729,41 +1038,78 @@ def vibrations(numbers: Sequence[int], positions, charge: float = 0.0, multiplic
     same ways — so this is a cost change and not a numerical one.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.vibrations(
+    return _rust.vibrations(
         n,
         p,
-        float(charge),
-        int(multiplicity),
-        reference,
-        method,
-        _field(electric_field),
-        bool(hessian),
-        bool(frequencies),
-        bool(ir),
-        bool(orbital_response),
-        bool(response_density),
-        None if cphf_max_iter is None else int(cphf_max_iter),
-        None if cphf_tol is None else float(cphf_tol),
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        hessian=hessian,
+        frequencies=frequencies,
+        ir=ir,
+        orbital_response=orbital_response,
+        response_density=response_density,
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def dipole_derivatives(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None) -> dict:
+def dipole_derivatives(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """The atomic polar tensor ``∂μ_α/∂R_{a,β}`` alone, in units of ``e``.
 
     Same cost as :func:`ir_spectrum` — it is where most of that cost goes. Use this when the
     normal modes are not wanted.
+
+    cphf_max_iter, cphf_tol : int / float, optional
+        Iteration limit and residual threshold of the coupled-perturbed solve; ``None`` keeps the
+        defaults (100, 1e-9). It cannot be converged past the density it differentiates.
 
     Returns
     -------
     dict with keys ``dipole_derivatives`` (3 × 3N) and ``ndof``.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.dipole_derivatives(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field)
+    return _rust.dipole_derivatives(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def orbital_response(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, response_density: bool = False) -> dict:
+def orbital_response(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    response_density: bool = False,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """First-order orbital response ``U^j_{ai}`` — the CPHF coefficients.
 
     **Expensive**, and a by-product of the analytic Hessian: the ``U`` returned is the one the
@@ -775,6 +1121,10 @@ def orbital_response(numbers: Sequence[int], positions, charge: float = 0.0, mul
     response_density : bool
         Also return the ``3N`` AO-basis first-order densities ``∂P/∂R_j``. Off by default: that
         is the largest array in the calculation, and it is built on demand from ``U``.
+
+    cphf_max_iter, cphf_tol : int / float, optional
+        Iteration limit and residual threshold of the coupled-perturbed solve; ``None`` keeps the
+        defaults (100, 1e-9). It cannot be converged past the density it differentiates.
 
     Returns
     -------
@@ -788,19 +1138,33 @@ def orbital_response(numbers: Sequence[int], positions, charge: float = 0.0, mul
         run.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.orbital_response(
+    return _rust.orbital_response(
         n,
         p,
-        float(charge),
-        int(multiplicity),
-        reference,
-        method,
-        _field(electric_field),
-        bool(response_density),
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        response_density=response_density,
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def hessian(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, cphf_max_iter: int | None = None, cphf_tol: float | None = None) -> dict:
+def hessian(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """AM1 analytic (CPHF) Cartesian Hessian at the given geometry.
 
     The Hessian is the matrix of second derivatives ∂²E/∂R_i∂R_j. It is meaningful at any
@@ -808,11 +1172,9 @@ def hessian(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity
     matrix. Coordinates in **Ångström**; see :func:`single_point` for ``charge``/``multiplicity``/``reference``.
 
     cphf_max_iter, cphf_tol : int / float, optional
-        Iteration cap and residual threshold for the coupled-perturbed solve behind the Hessian.
-        ``None`` keeps the crate's defaults (100, 1e-9). These were private constants through
-        0.2.2: a system whose response needed more passes could not be given them from either API.
-        A response cannot be converged past the density it differentiates, so tightening
-        ``cphf_tol`` below the SCF's own accuracy asks for precision that is not there.
+        Iteration limit and residual threshold of the coupled-perturbed solve; ``None`` keeps the
+        defaults (100, 1e-9). It cannot be converged past the density it differentiates.
+
     Returns
     -------
     dict with keys:
@@ -824,14 +1186,27 @@ def hessian(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity
     Row/column index ``3*i + k`` is atom ``i``, axis ``k`` (0=x, 1=y, 2=z), in input atom order.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.hessian(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field),
-        None if cphf_max_iter is None else int(cphf_max_iter),
-        None if cphf_tol is None else float(cphf_tol),
+    return _rust.hessian(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def am1_bcc(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1) -> dict:
+def am1_bcc(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    **settings,
+) -> dict:
     """AM1-BCC partial charges for AMBER (Jakalian *et al.* 2000/2002).
 
     Runs the AM1 SCF for Mulliken charges, perceives the molecular graph, assigns the
@@ -848,27 +1223,43 @@ def am1_bcc(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity
         ``mulliken`` (list[float]) — the underlying AM1 Mulliken charges before corrections;
         ``atom_types`` (list[str]) — antechamber BCC atom-type codes (``"11"`` … ``"91"``;
         ``"0"`` means no type was assignable);
+        ``mol2`` (str) — the molecule with these charges as a mol2 file;
         ``warnings`` (list[str]) — anything the perception or the parameter lookup could not do
         confidently. **Check this.** An empty list means the molecule was fully covered by the
         typing rules; a non-empty one means some bond was left at its raw AM1 Mulliken charge,
         which is a difference of tenths of an electron rather than a rounding.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.am1_bcc(n, p, float(charge), int(multiplicity))
+    return _rust.am1_bcc(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        **settings,
+    )
 
 
-def frequencies(numbers: Sequence[int], positions, charge: float = 0.0, multiplicity: int = 1, reference: str = "auto", method: str = "am1", electric_field=None, cphf_max_iter: int | None = None, cphf_tol: float | None = None) -> dict:
+def frequencies(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = 'am1',
+    electric_field=None,
+    cphf_max_iter: int | None = None,
+    cphf_tol: float | None = None,
+    **settings,
+) -> dict:
     """Harmonic vibrational frequencies from the analytic (CPHF) Hessian.
 
     Evaluate at a **stationary point** (optimize first) for physically meaningful modes.
     Coordinates in **Ångström**; see :func:`single_point` for ``charge``/``multiplicity``/``reference``.
 
     cphf_max_iter, cphf_tol : int / float, optional
-        Iteration cap and residual threshold for the coupled-perturbed solve behind the Hessian.
-        ``None`` keeps the crate's defaults (100, 1e-9). These were private constants through
-        0.2.2: a system whose response needed more passes could not be given them from either API.
-        A response cannot be converged past the density it differentiates, so tightening
-        ``cphf_tol`` below the SCF's own accuracy asks for precision that is not there.
+        Iteration limit and residual threshold of the coupled-perturbed solve; ``None`` keeps the
+        defaults (100, 1e-9). It cannot be converged past the density it differentiates.
+
     Returns
     -------
     dict with keys:
@@ -879,28 +1270,47 @@ def frequencies(numbers: Sequence[int], positions, charge: float = 0.0, multipli
         orthonormal;
         ``cartesian_displacements`` (list[list[float]]) — ``M^(−1/2)`` times those, deliberately
         not renormalized;
-        ``translation_rotation_overlap`` (list[float]) — how much of each mode lies in the
-        rigid-body subspace, 0…1. A linear molecule has five rigid-body modes and a bent one six;
-        this reports which is which from the eigenvectors rather than from a frequency cutoff.
-    """
+        ``rigid_body_count`` (int) — how many translations and rotations were projected out before
+        the diagonalization: 6, 5 for a linear molecule, 3 for an atom, and fewer rotations in an
+        electric field. The lists above hold the vibrations only, ``3N − rigid_body_count``;
+        ``rigid_body_frequencies_cm`` (list[float]) — the curvature along each removed direction,
+        which is zero at a stationary point and nowhere else;
+        ``translation_rotation_overlap`` (list[float]) — what is left of the rigid-body motions in
+        each mode: zero;
+        ``all_frequencies_cm``, ``all_eigenvalues`` (list[float]) — the spectrum without the
+        projection, ``3N`` long."""
     n, p = _as_lists(numbers, positions)
-    return _native.frequencies(
-        n, p, float(charge), int(multiplicity), reference, method, _field(electric_field),
-        None if cphf_max_iter is None else int(cphf_max_iter),
-        None if cphf_tol is None else float(cphf_tol),
+    return _rust.frequencies(
+        n,
+        p,
+        charge=charge,
+        multiplicity=multiplicity,
+        reference=reference,
+        method=method,
+        electric_field=_field(electric_field),
+        cphf_max_iter=cphf_max_iter,
+        cphf_tol=cphf_tol,
+        **settings,
     )
 
 
-def _cell_and_pbc(cell, pbc):
-    """Normalize a cell and pbc flags the way every periodic entry point wants them."""
-    cell = np.asarray(cell, dtype=float).reshape(3, 3).tolist()
-    pbc = [bool(x) for x in np.asarray(pbc).reshape(-1)]
-    if len(pbc) == 1:
-        pbc = pbc * 3
-    return cell, pbc
-
-
-def pbc_hessian(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> dict:
+def pbc_hessian(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Analytic force constants at ``q = 0`` with **k-point sampling** — the periodic Hessian.
 
     Unlike the Γ-only path this does not lean on the exchange taper: sampling ``k`` makes the
@@ -908,31 +1318,52 @@ def pbc_hessian(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), ch
     Hamiltonian implies rather than the ones the taper leaves behind. See ``docs/pbc.md``.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
-    dict with ``hessian_hartree_per_bohr2``, ``hessian_ev_per_angstrom2`` and ``ndof``.
+    dict with ``hessian_hartree_per_bohr2``, ``hessian_ev_per_angstrom2``, ``ndof`` and
+    ``charged_cell_warning`` (str or None).
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.pbc_hessian(
-        n, p, cell, pbc, tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.pbc_hessian(
+        n,
+        p,
+        cell,
+        pbc,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
 
-def born_charges(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> dict:
+def born_charges(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Born effective charges ``Z*_{a,αβ}``, in units of ``e``.
 
     ``Z*`` is how much dipole appears when an atom moves — the crystal's counterpart of
@@ -941,34 +1372,55 @@ def born_charges(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), c
     term by term.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
     dict with keys:
         ``born_charges`` (list of 3×3 tensors, one per atom);
         ``acoustic_sum_rule_error`` (3×3) — ``Σ_a Z*_a``, which must vanish: translating the
-        crystal produces no dipole. Reported rather than left to be recomputed.
+        crystal produces no dipole. Reported rather than left to be recomputed;
+        ``charged_cell_warning`` (str or None).
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.born_charges(
-        n, p, cell, pbc, tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.born_charges(
+        n,
+        p,
+        cell,
+        pbc,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
 
-def polarizability(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> dict:
+def polarizability(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Clamped-ion polarizability ``alpha`` (Bohr^3), in **any** periodic dimensionality.
 
     The same ``alpha`` :func:`dielectric` returns, without the ``eps_inf`` conversion -- which is
@@ -976,34 +1428,57 @@ def polarizability(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2),
     needs ``V`` to be a volume.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
-    dict with ``polarizability_bohr3`` (3x3), ``measure`` (the cell's volume, area or length) and
-    ``n_periodic``. Divide by ``measure`` yourself, and mind what the result is: dimensionless in
+    dict with ``polarizability_bohr3`` (3x3), ``measure`` (the cell's volume, area or length),
+    ``n_periodic`` and ``charged_cell_warning`` (str or None). Divide by ``measure`` yourself, and mind what the result is: dimensionless in
     3D, a **length** for a slab, an **area** for a chain. Turning a slab's into a dielectric
     constant needs a thickness, which is a choice about the material and not something a supercell
     fixes.
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.polarizability(
-        n, p, cell, pbc, tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.polarizability(
+        n,
+        p,
+        cell,
+        pbc,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
-def dielectric_function(numbers: Sequence[int], positions, cell, pbc, q, chain_radius=None, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> float:
+
+def dielectric_function(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    q,
+    chain_radius=None,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> float:
     """Macroscopic longitudinal dielectric function ``eps(q)``, in any dimensionality.
 
     ``q`` is a Cartesian wavevector in **inverse Bohr** and must lie in the periodic subspace.
@@ -1023,18 +1498,43 @@ def dielectric_function(numbers: Sequence[int], positions, cell, pbc, q, chain_r
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    q = np.asarray(q, dtype=float).reshape(-1)
-    if q.size != 3:
-        raise ValueError(f"q must have three components, got {q.size}")
-    return _native.dielectric_function(
-        n, p, cell, pbc, q.tolist(),
-        None if chain_radius is None else float(chain_radius),
-        tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.dielectric_function(
+        n,
+        p,
+        cell,
+        pbc,
+        q=_three(q, "q"),
+        chain_radius=chain_radius,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
-def polarization(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), strings: int = 8, charge: float = 0.0, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500) -> dict:
+
+def polarization(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(2, 2, 2),
+    strings: int = 8,
+    charge: float = 0.0,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    **settings,
+) -> dict:
     """Berry-phase polarization (King-Smith--Vanderbilt), ``e/Bohr²``.
 
     **Three-dimensional, restricted cells only.** ``strings`` is the number of k points per
@@ -1044,28 +1544,58 @@ def polarization(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), s
     Returns
     -------
     dict with ``polarization``, ``electronic``, ``ionic`` (each a 3-vector), ``phase_turns``
-    (three Berry phases in turns), ``quantum`` (the three ``e a_α/Ω`` vectors) and
-    ``string_length``.
+    (three Berry phases in turns), ``quantum`` (the three ``e a_α/Ω`` vectors),
+    ``string_length`` and ``charged_cell_warning`` (str or None: with a net charge the value depends
+    on the choice of origin).
 
     Notes
     -----
     Defined **modulo the quantum**: only differences between two states on a common branch are
-    physical, which is what ``BerryPolarization::difference`` does on the Rust side.
+    physical, and :func:`polarization_difference` takes them.
 
-    The phase in this atom-centred minimal basis tracks the charge **centres** -- the
-    ``e^{-i b·τ}`` factor sits on each orbital's own atom -- and carries no on-site ``s``--``p``
-    moment. Against the CPHF Born charges that is a 0.207 e gap on HF and 7.5e-13 e on a
-    hydrogen-only cell, where the moment cannot exist. See ``docs/pbc.md``.
+    It holds the charges at their atoms and the on-site ``s``--``p`` moments, and its derivatives
+    are the Born charges of :func:`born_charges`. The cell has to be an insulator. See
+    ``docs/pbc.md``.
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.polarization(
-        n, p, cell, pbc, tuple(int(k) for k in kpts), int(strings), float(charge), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
+    return _rust.polarization(
+        n,
+        p,
+        cell,
+        pbc,
+        kpts=_counts(kpts, "kpts"),
+        strings=strings,
+        charge=charge,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        **settings,
     )
 
 
-def finite_field(numbers: Sequence[int], positions, cell, pbc, field, kpts=(4, 4, 4), charge: float = 0.0, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, max_outer: int = 60, outer_tol: float = 1.0e-8, outer_mixing: float = 0.5) -> dict:
+def finite_field(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    field,
+    kpts=(4, 4, 4),
+    charge: float = 0.0,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    max_outer: int = 60,
+    outer_tol: float = 1e-08,
+    outer_mixing: float = 0.5,
+    **settings,
+) -> dict:
     """A finite electric field **along** a periodic direction, by the Berry-phase enthalpy.
 
     ``field`` is in **atomic units** (Hartree per e·Bohr), like every other field in this module.
@@ -1084,19 +1614,49 @@ def finite_field(numbers: Sequence[int], positions, cell, pbc, field, kpts=(4, 4
     Returns
     -------
     dict with ``energy_ev``, ``enthalpy_ev`` (the quantity minimized), ``polarization``,
-    ``electronic``, ``ionic``, ``phase_turns``, ``charges``, ``outer_iterations`` and
-    ``scf_iterations``.
+    ``electronic``, ``ionic``, ``phase_turns``, ``charges``, ``outer_iterations``,
+    ``scf_iterations``, ``converged`` and ``charged_cell_warning``.
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.finite_field(
-        n, p, cell, pbc, _field(field), tuple(int(k) for k in kpts), float(charge), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        int(max_outer), float(outer_tol), float(outer_mixing),
+    return _rust.finite_field(
+        n,
+        p,
+        cell,
+        pbc,
+        field=_three(field, "field"),
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        max_outer=max_outer,
+        outer_tol=outer_tol,
+        outer_mixing=outer_mixing,
+        **settings,
     )
 
 
-def dielectric(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> dict:
+def dielectric(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Clamped-ion polarizability ``α`` (Bohr³) and electronic dielectric tensor ``ε_∞``.
 
     **Three-dimensional cells only.** ``ε_∞ = 1 + 4πα/Ω`` needs ``Ω`` to be a volume; a chain has
@@ -1105,38 +1665,60 @@ def dielectric(numbers: Sequence[int], positions, cell, pbc, kpts=(2, 2, 2), cha
     material is — and it carries the depolarization factor the low-dimensional case needs.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
-    dict with ``polarizability_bohr3`` and ``epsilon_infinity``, each a 3×3.
+    dict with ``polarizability_bohr3`` and ``epsilon_infinity``, each a 3×3, and
+    ``charged_cell_warning`` (str or None).
 
     Notes
     -----
-    This is a clamped-ion tight-binding response to the model's own dipole operator, **not** a
-    Berry-phase polarization. The position operator it uses is not a well-defined periodic
-    operator; what makes the result meaningful anyway is that the response conserves charge, so
-    the origin dependence cancels — measured at 1e-14 relative, not argued.
+    This is the clamped-ion response to a uniform field: the derivative of the Berry-phase
+    polarization with the atoms held in place. The position operator is the derivative with respect
+    to ``k``, plus the dipole of each atom. It does not depend on the origin of the cell.
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.dielectric(
-        n, p, cell, pbc, tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.dielectric(
+        n,
+        p,
+        cell,
+        pbc,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
 
-def dielectric_with_extent(numbers: Sequence[int], positions, cell, pbc, slab_thickness=None, wire_cross_section=None, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, allow_fractional_occupations: bool = False) -> dict:
+def dielectric_with_extent(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    slab_thickness=None,
+    wire_cross_section=None,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """``eps_infinity`` for a **slab or a chain**, given the extent you assign the material.
 
     Parameters
@@ -1164,16 +1746,8 @@ def dielectric_with_extent(numbers: Sequence[int], positions, cell, pbc, slab_th
     reduces to :func:`dielectric`'s ``1 + 4*pi*alpha/Omega``.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
@@ -1185,6 +1759,7 @@ def dielectric_with_extent(numbers: Sequence[int], positions, cell, pbc, slab_th
         ``rytova_keldysh_length`` is half the first, which is the layer's intrinsic screening
         length. ``axis_mixing`` reports how much of ``alpha`` couples the distinguished axis to its
         complement — the part the split drops, zero whenever that axis is principal.
+        ``charged_cell_warning`` (str or None).
 
         Those two are **scalars**, and ``alpha_par`` in them is the *mean* over the
         two-dimensional half — the plane for a slab, the transverse pair for a wire. The identities
@@ -1194,17 +1769,50 @@ def dielectric_with_extent(numbers: Sequence[int], positions, cell, pbc, slab_th
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    return _native.dielectric_with_extent(
-        n, p, cell, pbc,
-        None if slab_thickness is None else float(slab_thickness),
-        None if wire_cross_section is None else float(wire_cross_section),
-        tuple(int(k) for k in kpts), float(charge), int(multiplicity), method,
-        float(realspace_cutoff), float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(allow_fractional_occupations),
+    return _rust.dielectric_with_extent(
+        n,
+        p,
+        cell,
+        pbc,
+        slab_thickness=slab_thickness,
+        wire_cross_section=wire_cross_section,
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
 
-def dfpt(numbers: Sequence[int], positions, cell, pbc, q_points, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, long_range: str = "auto", cpscf_tol: float = 1.0e-8, cpscf_max_iter: int = 200, cpscf_mixing: float = 0.7, smearing_ev: float = 0.0, allow_fractional_occupations: bool = False) -> dict:
+def dfpt(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    q_points,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    long_range: str = "auto",
+    cpscf_tol: float = 1e-08,
+    cpscf_max_iter: int = 200,
+    cpscf_mixing: float = 0.7,
+    smearing_ev: float = 0.0,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Phonons at **arbitrary** ``q`` by density-functional perturbation theory.
 
     No supercell. The response is solved on the primitive cell directly, with the perturbation
@@ -1222,31 +1830,21 @@ def dfpt(numbers: Sequence[int], positions, cell, pbc, q_points, kpts=(2, 2, 2),
         zeroth-order state satisfies the SCF condition, so a response sampled more finely than
         its own density would be the response of a different functional.
     long_range : str
-        ``"auto"`` (default) includes the long-range monopole term for a 3D cell and leaves it
-        out for a chain or a slab, where it is not implemented; ``"require"`` makes its absence
-        an error; ``"off"`` excludes it everywhere.
+        ``"auto"`` (default) and ``"require"`` include the long-range monopole term, for a crystal,
+        a slab and a chain alike; ``"off"`` leaves it out, for comparison.
     cpscf_tol, cpscf_max_iter, cpscf_mixing : float / int / float
-        The coupled-perturbed self-consistent solve. It is a **linearly mixed fixed point**, not
-        the conjugate-gradient solver the molecular CPHF uses, so on a dense polar 3D cell it can
-        need more than the default 200 iterations to reach 1e-10 — a converged-but-slow case
-        looks like ``worst residual=5e-9`` in the error. Loosen ``cpscf_tol`` to 1e-8, or raise
-        ``cpscf_max_iter``, rather than reading the failure as a defect in the geometry.
+        The coupled-perturbed self-consistent solve, by DIIS; ``cpscf_mixing`` is the step taken
+        where that has nothing to extrapolate from. If a dense polar cell does not get to
+        ``cpscf_tol`` in ``cpscf_max_iter`` iterations, loosen the one or raise the other.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
-
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
     Returns
     -------
-    dict with ``q_points``, ``frequencies_cm`` (one list of ``3·nat`` values per q) and ``method``.
+    dict with ``q_points``, ``frequencies_cm`` (one list of ``3·nat`` values per q),
+    ``charged_cell_warning`` (str or None) and ``method``.
 
     Notes
     -----
@@ -1258,17 +1856,53 @@ def dfpt(numbers: Sequence[int], positions, cell, pbc, q_points, kpts=(2, 2, 2),
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    q_points = np.asarray(q_points, dtype=float).reshape(-1, 3).tolist()
-    return _native.dfpt(
-        n, p, cell, pbc, q_points, tuple(int(k) for k in kpts), float(charge),
-        int(multiplicity), method, float(realspace_cutoff), float(exchange_cutoff),
-        float(e_tol), float(p_tol), int(max_scf), long_range,
-        float(cpscf_tol), int(cpscf_max_iter), float(cpscf_mixing), float(smearing_ev),
-        bool(allow_fractional_occupations),
+    return _rust.dfpt(
+        n,
+        p,
+        cell,
+        pbc,
+        q_points=_q_points(q_points),
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        long_range=long_range,
+        cpscf_tol=cpscf_tol,
+        cpscf_max_iter=cpscf_max_iter,
+        cpscf_mixing=cpscf_mixing,
+        smearing_ev=smearing_ev,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
 
 
-def lo_to_frequencies(numbers: Sequence[int], positions, cell, pbc, supercell=(2, 2, 2), direction=(1.0, 0.0, 0.0), q_points=None, kpts=(2, 2, 2), charge: float = 0.0, multiplicity: int = 1, method: str = "am1", realspace_cutoff: float = 40.0, exchange_cutoff: float = 20.0, e_tol: float = 1.0e-11, p_tol: float = 1.0e-10, max_scf: int = 500, enforce_acoustic_sum_rule: bool = True, eigenvectors: bool = False, allow_fractional_occupations: bool = False) -> dict:
+def lo_to_frequencies(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc,
+    supercell=(2, 2, 2),
+    direction=(1.0, 0.0, 0.0),
+    q_points=None,
+    kpts=(2, 2, 2),
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    method: str = 'am1',
+    realspace_cutoff: float = 40.0,
+    exchange_cutoff: float = 20.0,
+    e_tol: float = 1e-11,
+    p_tol: float = 1e-10,
+    max_scf: int = 500,
+    enforce_acoustic_sum_rule: bool = True,
+    eigenvectors: bool = False,
+    allow_fractional_occupations: bool = False,
+    **settings,
+) -> dict:
     """Supercell phonons with the **LO–TO splitting** restored, from ``Z*`` and ``ε_∞``.
 
     **Three-dimensional cells only**: the non-analytic term ``4π(q·Z*)²/(Ω q·ε_∞·q)`` is the 3D
@@ -1286,21 +1920,17 @@ def lo_to_frequencies(numbers: Sequence[int], positions, cell, pbc, supercell=(2
         limit *is* direction dependent — that is what LO–TO splitting means.
 
     allow_fractional_occupations : bool
-        Run anyway on a ground state whose levels are fractionally occupied, instead of raising.
-        Every response path here derives from a fixed integer occupation — there is no ``∂f/∂ε``
-        term anywhere in the coupled-perturbed equations — so a partially filled band is a term
-        the equations do not have rather than a small error in the answer. Through 0.2.2 both
-        paths ran regardless and both went wrong quietly, which is what the refusal replaces.
+        Run on a ground state with fractionally occupied levels instead of raising. The response
+        equations have no term for a change of occupation, so the answer is then missing one.
 
-        It does **not** gate smearing. The judgement is on the *converged occupations*, so a
-        gapped system smeared well below its gap is accepted: measured, cubic BN on a 4×4×4 mesh
-        at ``smearing_ev=0.3`` passes. Widening ``kT`` is the move that breaks it, and a finer
-        mesh is the one that does not.
+    eigenvectors : bool
+        Also return the mode vectors, as :func:`phonons` does, of the matrix with the splitting.
 
     Returns
     -------
     dict with ``frequencies_cm`` (split), ``frequencies_cm_no_lo_to`` (what :func:`phonons`
-    gives), ``born_charges``, ``dielectric``, ``direction``, ``supercell`` and ``method``, so the
+    gives), ``reference_stable`` (as there), ``born_charges``, ``dielectric``, ``direction``,
+    ``supercell``, ``charged_cell_warning`` (str or None) and ``method``, so the
     size of the shift is visible rather than asserted.
 
     Notes
@@ -1310,13 +1940,26 @@ def lo_to_frequencies(numbers: Sequence[int], positions, cell, pbc, supercell=(2
     """
     n, p = _as_lists(numbers, positions)
     cell, pbc = _cell_and_pbc(cell, pbc)
-    if q_points is not None:
-        q_points = np.asarray(q_points, dtype=float).reshape(-1, 3).tolist()
-    return _native.lo_to_frequencies(
-        n, p, cell, pbc, tuple(int(s) for s in supercell),
-        tuple(float(d) for d in direction), q_points, tuple(int(k) for k in kpts),
-        float(charge), int(multiplicity), method, float(realspace_cutoff),
-        float(exchange_cutoff), float(e_tol), float(p_tol), int(max_scf),
-        bool(enforce_acoustic_sum_rule),
-        bool(allow_fractional_occupations),
+    result = _rust.lo_to_frequencies(
+        n,
+        p,
+        cell,
+        pbc,
+        supercell=_counts(supercell, "supercell"),
+        direction=tuple(_three(direction, "direction")),
+        q_points=None if q_points is None else _q_points(q_points),
+        kpts=_counts(kpts, "kpts"),
+        charge=charge,
+        multiplicity=multiplicity,
+        method=method,
+        realspace_cutoff=realspace_cutoff,
+        exchange_cutoff=exchange_cutoff,
+        e_tol=e_tol,
+        p_tol=p_tol,
+        max_scf=max_scf,
+        enforce_acoustic_sum_rule=enforce_acoustic_sum_rule,
+        eigenvectors=eigenvectors,
+        allow_fractional_occupations=allow_fractional_occupations,
+        **settings,
     )
+    return _warn_if_saddle(result)

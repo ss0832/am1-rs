@@ -133,7 +133,7 @@ const DEGENERACY_FLOOR: f64 = 1.0e-8;
 /// | | `q²` × kernel | at Γ |
 /// |---|---|---|
 /// | 3D | finite, direction dependent | **discontinuous** — this is LO–TO |
-/// | 2D | `O(|q|) → 0` | continuous, slope `∝|q|`: no splitting at Γ, a linear kink |
+/// | 2D | `O(q) → 0` | continuous, slope `∝ q`: no splitting at Γ, a linear kink |
 /// | 1D | `q² ln(1/q) → 0` | continuous, non-analytic at higher order |
 ///
 /// Only 3D is discontinuous. See `docs/pbc.md`.
@@ -167,7 +167,8 @@ pub enum LongRange {
 // `cpscf_max_iter = 0`, which is a solver that never converges and never iterates.
 #[derive(Clone, Debug)]
 pub struct DfptOptions {
-    /// Brillouin-zone mesh for the whole calculation. `None` uses [`PbcOptions::kmesh`].
+    /// Brillouin-zone mesh for the whole calculation, ground state included. `None` uses that of
+    /// the [`PbcOptions`]: [`PbcOptions::kpoints`] if given, [`PbcOptions::kmesh`] if not.
     pub kmesh: Option<crate::pbc::kpoints::KMesh>,
     /// An explicit k-point list instead of a mesh; weights must sum to 1. Mutually exclusive
     /// with [`DfptOptions::kmesh`].
@@ -178,8 +179,8 @@ pub struct DfptOptions {
     ///
     /// # It cannot usefully be tighter than the ground state underneath it
     ///
-    /// The default is `1e-10` while [`PbcOptions::p_tol`] defaults to `1e-7` — three orders
-    /// looser. On most systems that is harmless, because the ground-state SCF stops *well* inside
+    /// [`PbcOptions::p_tol`] defaults to `1e-7`, and until 0.2.2 this defaulted to `1e-10`, three orders
+    /// tighter. On most systems that is harmless, because the ground-state SCF stops *well* inside
     /// its own tolerance and the response has room to converge. On a system where it does not,
     /// asking for `1e-10` is asking for something the density being differentiated cannot supply,
     /// and the symptom is a CPSCF that runs to its iteration cap at a residual that will not move.
@@ -211,7 +212,8 @@ pub struct DfptOptions {
     pub cpscf_tol: f64,
     /// Iteration cap for the coupled-perturbed self-consistent solve.
     pub cpscf_max_iter: usize,
-    /// Mixing fraction on the response density: `mix·new + (1−mix)·old`.
+    /// Mixing fraction on the response density, `mix·new + (1−mix)·old`, where DIIS has nothing to
+    /// extrapolate from.
     pub cpscf_mixing: f64,
     /// Return the `(k, k+q)` first-order densities in [`DfptResult::response`].
     ///
@@ -220,7 +222,7 @@ pub struct DfptOptions {
     pub keep_response: bool,
     /// Force the dense or the sparse contraction of `C(q)` instead of choosing by cost.
     ///
-    /// `None`, the default, calls [`select_contraction`], which compares the two operation counts
+    /// `None`, the default, calls `select_contraction`, which compares the two operation counts
     /// and the memory the dense route would need. Set it only to measure one route against the
     /// other -- the two compute the same sum in a different order and must agree to roundoff,
     /// which is what `tests/pbc_dfpt_contraction.rs` checks.
@@ -229,7 +231,7 @@ pub struct DfptOptions {
     ///
     /// Zero, the default, leaves it off. The response density slosh for the same reason the
     /// ground-state one does -- long-wavelength charge transfer, damped by `(1 + kappa*gamma)^-1`
-    /// against the same monopole Coulomb kernel; see [`crate::pbc::kerker`]. It is off by default
+    /// against the same monopole Coulomb kernel; see `crate::pbc::kerker`. It is off by default
     /// because most systems converge without it, and it is **not validated to change any
     /// outcome**.
     ///
@@ -287,9 +289,30 @@ impl DfptOptions {
                     .into(),
             ));
         }
+        if !q.fractional.iter().all(|x| x.abs() <= MOST_Q) {
+            return Err(Am1Error::InvalidInput(format!(
+                "q must be finite and within {MOST_Q} reciprocal lattice vectors of the origin, got \
+                 {:?}",
+                q.fractional
+            )));
+        }
+        for (name, value, most) in [
+            ("cpscf_tol", self.cpscf_tol, f64::INFINITY),
+            ("cpscf_mixing", self.cpscf_mixing, 1.0),
+        ] {
+            if !(value > 0.0 && value.is_finite() && value <= most) {
+                return Err(Am1Error::InvalidInput(format!(
+                    "`{name}` must be positive{}, got {value}",
+                    if most == 1.0 { " and at most 1" } else { "" }
+                )));
+            }
+        }
         Ok(())
     }
 }
+
+/// Further out than this the digits of `q` that tell it from a reciprocal lattice vector are lost.
+const MOST_Q: f64 = 1.0e6;
 
 impl Default for DfptOptions {
     /// The constants the solver used before they were exposed, with the long-range term on
@@ -392,6 +415,18 @@ impl ComplexBlocks {
         if let Some(idx) = self.re.position(t) {
             self.re.blocks[idx][(i, j)] += v[0];
             self.im.blocks[idx][(i, j)] += v[1];
+        }
+    }
+
+    /// Add a real and an imaginary matrix to the `T = 0` block.
+    fn add_onsite(&mut self, m: &(Matrix, Matrix)) {
+        if let Some(idx) = self.re.position(ImageOffset::origin()) {
+            for (block, part) in [(&mut self.re, &m.0), (&mut self.im, &m.1)] {
+                let target = block.blocks[idx].as_mut_slice();
+                for (x, y) in target.iter_mut().zip(part.as_slice()) {
+                    *x += y;
+                }
+            }
         }
     }
 
@@ -547,7 +582,7 @@ pub struct DfptResult {
     /// Occupations at `k` and at `k + q`, electrons per orbital (`0 … 2`).
     pub occupations: Vec<(Vec<f64>, Vec<f64>)>,
     /// First-order density `ΔP^j(k)` per degree of freedom per k point, rows at `k + q` and
-    /// columns at `k`, in the AO basis.
+    /// columns at `k`, in the AO basis. For an open shell that of the α electrons only.
     ///
     /// `None` unless it was asked for: this is `O(ndof · n_k · nao²)` and is the largest array in
     /// the calculation. The solver streams each perturbation — solve, contract, drop — so asking
@@ -570,7 +605,7 @@ pub struct DfptResult {
     /// sparse form loses. `bare_nonzeros` sums over every translation inside the real-space
     /// cutoff, and a small cell admits several hundred of them: rutile GeO₂ reports 110944
     /// against `nao² = 576`, so the sparse contraction does 190 times the work a dense one would.
-    /// The crossover is `nao² ≈ nnz`, and [`select_contraction`] picks the cheaper side of it per
+    /// The crossover is `nao² ≈ nnz`, and `select_contraction` picks the cheaper side of it per
     /// calculation instead of assuming which one that is.
     pub bare_nonzeros: usize,
     pub bare_dense_elements: usize,
@@ -617,7 +652,8 @@ pub fn dynamical_matrix_dfpt_with(
 /// the only `q` where the sum rule is a statement about this matrix — at `q ≠ 0` a uniform
 /// translation is not a solution and there is nothing to impose.
 fn impose_acoustic_sum_rule_at_gamma(molecule: &Molecule, c: &mut CMatrix, q: KPoint) {
-    if q.fractional.iter().any(|f| f.abs() > 1.0e-12) {
+    // A reciprocal lattice vector is the same point.
+    if q.fractional.iter().any(|f| (f - f.round()).abs() > 1.0e-12) {
         return;
     }
     let nat = molecule.atoms.len();
@@ -736,30 +772,128 @@ pub fn force_constants_at_q_with(
     dfpt: &DfptOptions,
     q: KPoint,
 ) -> Result<DfptResult> {
+    molecule.validate()?;
     dfpt.check(molecule, q)?;
-    if options.fold_time_reversal && dfpt.kpoints.is_none() {
-        return Err(Am1Error::InvalidInput(
-            "DFPT cannot use a time-reversal-folded mesh: folding merges k with −k, which is \
-             exact for the ground state, but a q-point response relates k to k + q — a different \
-             pairing — so the two halves of a folded pair are inequivalent. Set \
-             `fold_time_reversal: false`."
-                .into(),
-        ));
-    }
     let cell = molecule
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("DFPT needs a periodic cell".into()))?;
-    // The k-set drives the ground state too, so that the zeroth order the response is built on
-    // actually satisfies the SCF condition on the very points being sampled. Handing the resolved
-    // list to the SCF — rather than a mesh description it would resolve again — is what makes
-    // that identity rather than a convention two call sites have to keep agreeing about.
-    let kpoints = response_kpoints(&cell, options, dfpt)?;
-    let scf_options = PbcOptions {
-        kpoints: Some(kpoints.clone()),
+    // The points go into the options before anything else is settled: how far exchange may be
+    // summed depends on them, and the ground state has to be that of these very points. Handing
+    // the resolved list on, rather than a mesh to be resolved again, makes that an identity.
+    let options = PbcOptions {
+        kpoints: Some(response_kpoints(&cell, options, dfpt)?),
         fold_time_reversal: false,
         ..options.clone()
     };
-    let options = &scf_options;
+    let shifts = crate::pbc::setup::compact(molecule)?.1;
+    let prepared = options.prepared(molecule)?;
+    let near = off_the_lattice_point(q);
+    let mut out = force_constants_of_prepared(&prepared.0, params, &prepared.1, dfpt, near)?;
+    out.relabel(&shifts, molecule, params)?;
+    out.q = q;
+    Ok(out)
+}
+
+/// `q`, no closer to a reciprocal lattice vector than the arithmetic can follow.
+///
+/// Towards one the kernel grows as `1/q²` and what it acts on falls as `q`. Closer than about `10⁻⁵` the
+/// response consists of rounding and did not converge, while the matrix has long reached its limit
+/// along that direction: so that is where it is taken. A `q` within `10⁻⁹` is the lattice vector.
+fn off_the_lattice_point(q: KPoint) -> KPoint {
+    const SAME: f64 = 1.0e-9;
+    const CLOSE: f64 = 1.0e-5;
+    let away = q.fractional.map(|x| x - x.round());
+    let largest = away.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if largest >= CLOSE || largest == 0.0 {
+        return q;
+    }
+    let scale = if largest < SAME { 0.0 } else { CLOSE / largest };
+    KPoint {
+        fractional: std::array::from_fn(|i| q.fractional[i].round() + scale * away[i]),
+        ..q
+    }
+}
+
+impl DfptResult {
+    /// Undo [`crate::pbc::setup::compact`]: the phases of `C(q)` and of `ΔP(k)` say which cell
+    /// each atom is in, and the caller's labels are the ones to answer in.
+    fn relabel(
+        &mut self,
+        shifts: &[ImageOffset],
+        molecule: &Molecule,
+        params: &Am1Parameters,
+    ) -> Result<()> {
+        if shifts.iter().all(|s| s.is_origin()) {
+            return Ok(());
+        }
+        // What the calculation calls cell `T` of an atom moved by `S`, the caller calls `T + S`.
+        // So a Bloch matrix turns as `M_ab(k) → e^{−ik·S_a} M_ab(k) e^{ik·S_b}`, and a
+        // displacement `u e^{iq·T}` of atom `c` picks up `e^{iq·S_c}`.
+        let per_dof: Vec<ImageOffset> = shifts.iter().flat_map(|s| [*s; 3]).collect();
+        turn(
+            &mut self.force_constants,
+            self.q,
+            &per_dof,
+            self.q,
+            &per_dof,
+        );
+        if let Some(response) = &mut self.response {
+            let basis = Basis::build(molecule, params)?;
+            let per_ao: Vec<ImageOffset> = basis.aos.iter().map(|ao| shifts[ao.atom]).collect();
+            for (dof, per_k) in response.iter_mut().enumerate() {
+                let (c, s) = self.q.phase(per_dof[dof]);
+                for (k, dp) in self.k_points.iter().zip(per_k) {
+                    let kq = KPoint {
+                        fractional: std::array::from_fn(|i| k.fractional[i] + self.q.fractional[i]),
+                        weight: k.weight,
+                    };
+                    turn(dp, kq, &per_ao, *k, &per_ao);
+                    for (re, im) in dp.re.as_mut_slice().iter_mut().zip(dp.im.as_mut_slice()) {
+                        (*re, *im) = (c * *re - s * *im, c * *im + s * *re);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `M_ab → e^{−iκ_l·S_a} M_ab e^{iκ_r·S_b}`.
+fn turn(
+    m: &mut CMatrix,
+    left: KPoint,
+    rows: &[ImageOffset],
+    right: KPoint,
+    columns: &[ImageOffset],
+) {
+    let rows: Vec<(f64, f64)> = rows.iter().map(|s| left.phase(*s)).collect();
+    let columns: Vec<(f64, f64)> = columns.iter().map(|s| right.phase(*s)).collect();
+    for (i, (ca, sa)) in rows.iter().enumerate() {
+        for (j, (cb, sb)) in columns.iter().enumerate() {
+            let (c, s) = (ca * cb + sa * sb, ca * sb - sa * cb);
+            let (re, im) = (m.re[(i, j)], m.im[(i, j)]);
+            m.re[(i, j)] = c * re - s * im;
+            m.im[(i, j)] = c * im + s * re;
+        }
+    }
+}
+
+/// [`force_constants_at_q_with`] on a structure and options that need no further preparation:
+/// `options.kpoints` is the k-set of the response.
+fn force_constants_of_prepared(
+    molecule: &Molecule,
+    params: &Am1Parameters,
+    options: &PbcOptions,
+    dfpt: &DfptOptions,
+    q: KPoint,
+) -> Result<DfptResult> {
+    let cell = molecule
+        .cell
+        .ok_or_else(|| Am1Error::InvalidInput("DFPT needs a periodic cell".into()))?;
+    let kpoints = options
+        .kpoints
+        .clone()
+        .ok_or_else(|| Am1Error::InvalidInput("DFPT needs its k points settled".into()))?;
     let scf = {
         let _t = crate::timing::Timer::start("dfpt:scf");
         run_pbc_scf(molecule, params, options)?
@@ -793,7 +927,7 @@ pub fn force_constants_at_q_with(
     // The `Off` check is here rather than inside the builder, so that the builder takes only what
     // it needs to build something and `DfptOptions` is not threaded through it to be compared
     // against a single variant.
-    let long_range = if dfpt.long_range == LongRange::Off {
+    let long_range = if dfpt.long_range == LongRange::Off || !options.ewald {
         None
     } else {
         LongRangeQ::build(
@@ -815,6 +949,7 @@ pub fn force_constants_at_q_with(
     // One context, built once, shared by all four helpers — which is what guarantees they see the
     // same `long_range` object rather than three independently constructed ones.
     let ctx = DfptContext {
+        stop: crate::interrupt::Token::current(),
         molecule,
         params,
         basis: &basis,
@@ -834,19 +969,14 @@ pub fn force_constants_at_q_with(
             // wants the unphased `q = 0` one, which is the same object the ground-state SCF
             // builds. Rebuilding it costs one Ewald sum against a solve that runs thousands of
             // iterations.
-            let monopole = crate::pbc::ewald::LongRangeMonopole::for_molecule_with(
-                molecule,
-                options
-                    .klopman_ohno_tail
-                    .then_some((params, options.realspace_cutoff)),
-                &neighbors,
-                options.ewald,
+            let monopole = crate::pbc::hessian::long_range_correction(
+                molecule, params, &basis, &neighbors, options,
             )?;
             Some(crate::pbc::kerker::Kerker::new(
                 molecule,
                 params,
                 &pair_ints.pairs,
-                monopole.as_ref().map(|(m, _)| &m.delta),
+                monopole.as_ref().map(|m| &m.delta),
                 dfpt.cpscf_kerker_kappa,
             )?)
         } else {
@@ -1231,22 +1361,58 @@ fn response_kpoints(
     options: &PbcOptions,
     dfpt: &DfptOptions,
 ) -> Result<Vec<KPoint>> {
-    if let Some(points) = &dfpt.kpoints {
+    let listed = match dfpt.kmesh {
+        Some(_) => None,
+        None => dfpt.kpoints.as_ref().or(options.kpoints.as_ref()),
+    };
+    if options.fold_time_reversal && listed.is_none() {
+        return Err(Am1Error::InvalidInput(
+            "DFPT cannot use a time-reversal-folded mesh: folding merges k with -k, which is \
+             exact for the ground state, but a q-point response relates k to k + q -- a different \
+             pairing -- so the two halves of a folded pair are inequivalent. Set \
+             `fold_time_reversal: false`."
+                .into(),
+        ));
+    }
+    if let Some(points) = listed {
         if points.is_empty() {
             return Err(Am1Error::InvalidInput(
                 "the explicit DFPT k-point list is empty".into(),
             ));
         }
         let total: f64 = points.iter().map(|k| k.weight).sum();
-        if (total - 1.0).abs() > 1.0e-12 {
+        if (total - 1.0).abs() > crate::pbc::kpoints::WEIGHT_TOL {
             return Err(Am1Error::InvalidInput(format!(
                 "explicit DFPT k-point weights must sum to 1, they sum to {total}"
             )));
         }
-        return Ok(points.clone());
+        return Ok(with_time_reversed(points));
     }
     let mesh = dfpt.kmesh.unwrap_or(options.kmesh);
     mesh.resolve(lattice, false)
+}
+
+/// `points`, with half the weight of each given to its negative where that is not listed as well.
+fn with_time_reversed(points: &[KPoint]) -> Vec<KPoint> {
+    let same = |a: &KPoint, b: [f64; 3]| {
+        let near = |x: f64, y: f64| (x - y - (x - y).round()).abs() < 1.0e-9;
+        (0..3).all(|i| near(a.fractional[i], b[i]))
+    };
+    let mut out = Vec::with_capacity(points.len());
+    for k in points {
+        let negative = k.fractional.map(|x| -x);
+        let listed = |p: &KPoint| same(p, negative) && (p.weight - k.weight).abs() < 1.0e-12;
+        if points.iter().any(listed) {
+            out.push(*k);
+        } else {
+            let weight = 0.5 * k.weight;
+            let fractional = k.fractional;
+            out.push(KPoint { fractional, weight });
+            let fractional = negative;
+            out.push(KPoint { fractional, weight });
+        }
+    }
+    out
 }
 
 /// Everything the `q`-point response needs that is fixed for the whole calculation.
@@ -1275,6 +1441,7 @@ struct DfptContext<'a> {
     kerker: Option<crate::pbc::kerker::Kerker>,
     /// Index of the origin block in `translations`, where the atomic charge lives.
     origin_index: usize,
+    stop: crate::interrupt::Token,
 }
 
 /// Ground-state bands at every `k` and its partner `k + q`, filled against one chemical potential.
@@ -1317,7 +1484,13 @@ fn solve_bands(
     //
     // `ctx.neighbors` rather than a fresh list: it is built from the same cutoff, so rebuilding it
     // per `solve_bands` call was pure repetition.
-    let delta = crate::pbc::hessian::long_range_delta(molecule, params, ctx.neighbors, options)?;
+    let delta = crate::pbc::hessian::long_range_correction(
+        molecule,
+        params,
+        ctx.basis,
+        ctx.neighbors,
+        options,
+    )?;
     // Coulomb from the **total** density, exchange from this channel's own at its own weight —
     // the same `(total, spin, scale)` triple `build_realspace_fock` takes everywhere else.
     let fock = crate::pbc::scf::build_realspace_fock(
@@ -1443,6 +1616,9 @@ fn solve_bands(
             },
         });
     }
+    if options.require_integer_occupations {
+        crate::fermi::require_gap(&levels, &filled.fractions, nao)?;
+    }
     Ok(bands)
 }
 /// The long-range monopole correction, evaluated once per `q` for every atom pair.
@@ -1477,6 +1653,8 @@ struct LongRangeQ {
     hess_q: Vec<[[[f64; 2]; 3]; 3]>,
     /// `∂²Δ(0; d_ab)/∂d²`, real.
     hess_0: Vec<[[f64; 3]; 3]>,
+    /// The hybrid-dipole channel of the same sums.
+    surface: Option<crate::pbc::surface::PhasedSurface>,
 }
 
 impl LongRangeQ {
@@ -1498,10 +1676,10 @@ impl LongRangeQ {
         let cell = molecule
             .cell
             .ok_or_else(|| Am1Error::InvalidInput("DFPT needs a periodic cell".into()))?;
-        // Every dimensionality since 0.2.2. `LongRangeKernel::for_lattice` dispatches to the 3D
-        // Ewald sum, the 2D Parry sum or the 1D chain sum, and each now has a phased counterpart —
-        // which is what this used to be missing, and the only reason a slab or a chain was refused.
-        let Some(ewald) = crate::pbc::ewald::LongRangeKernel::for_lattice(&cell)? else {
+        let Some(monopole) = crate::pbc::hessian::long_range_correction(
+            molecule, params, basis, neighbors, options,
+        )?
+        else {
             return Ok(None); // a molecule: no lattice sum to correct
         };
         let origin = density
@@ -1511,9 +1689,14 @@ impl LongRangeQ {
 
         let nat = molecule.atoms.len();
         let q_cart = crate::pbc::ewald::q_cartesian(&cell, q.fractional);
-        let translations = &neighbors.translations;
+        let surface = monopole
+            .surface
+            .clone()
+            .map(|s| crate::pbc::surface::PhasedSurface::new(s, origin, q_cart))
+            .transpose()?;
 
         let mut me = Self {
+            surface,
             charges,
             nat,
             value_q: vec![[0.0; 2]; nat * nat],
@@ -1541,23 +1724,8 @@ impl LongRangeQ {
                 let mut h0 = vec![[[0.0; 3]; 3]; nat];
                 for b in 0..nat {
                     let d = molecule.atoms[b].position - molecule.atoms[a].position;
-                    let is_self = a == b;
-                    let pq = crate::pbc::ewald::phased_delta(
-                        q_cart,
-                        d,
-                        &cell,
-                        translations,
-                        &ewald,
-                        is_self,
-                    );
-                    let p0 = crate::pbc::ewald::phased_delta(
-                        crate::math::Vec3::zero(),
-                        d,
-                        &cell,
-                        translations,
-                        &ewald,
-                        is_self,
-                    );
+                    let pq = monopole.pair_phased(q_cart, a, b, d);
+                    let p0 = monopole.pair_phased(crate::math::Vec3::zero(), a, b, d);
                     vq[b] = pq.value;
                     gq[b] = pq.gradient;
                     hq[b] = pq.hessian;
@@ -1583,26 +1751,6 @@ impl LongRangeQ {
             }
         }
 
-        // The Klopman–Ohno tail, on the **value** only: it is a per-pair constant, so it enters the
-        // response kernel and neither derivative (see `klopman_ohno_tail_matrix`, which also derives
-        // why the same constant is right at every `q`).
-        //
-        // Not optional. The ground state is converged with the tail in its Fock, so a response
-        // kernel built without it is the response of a different Hamiltonian — and at `q = 0` that
-        // showed up directly, as `D(0)` missing the `q = 0` Hessian by 4.6e-4 eV/Bohr².
-        if options.klopman_ohno_tail {
-            if let Some(ko) = crate::pbc::ewald::klopman_ohno_tail_matrix(
-                molecule,
-                params,
-                options.realspace_cutoff,
-            )? {
-                for a in 0..nat {
-                    for b in 0..nat {
-                        me.value_q[a * nat + b][0] += ko.value(a, b);
-                    }
-                }
-            }
-        }
         Ok(Some(me))
     }
 }
@@ -1668,6 +1816,7 @@ fn solve_response_channels(
     let mut resid_history: Vec<Vec<f64>> = Vec::with_capacity(CPSCF_DIIS_DEPTH);
 
     for iteration in 0..dfpt.cpscf_max_iter {
+        ctx.stop.check()?;
         // The screened potential: bare plus the kernel's response to the current `ΔP`.
         // Iteration 0 is the uncoupled (independent-particle) response.
         let kernels: Option<Vec<ComplexBlocks>> = if iteration == 0 {
@@ -1947,6 +2096,9 @@ fn fock_response_q(
                 out.add(ImageOffset::origin(), off + k, off + k, [-v[0], -v[1]]);
             }
         }
+        if let Some(s) = &lr.surface {
+            out.add_onsite(&s.fock_of_response(p0r, p0i));
+        }
     }
 
     // One-centre: local, so no phase, and the kernel is linear — the real and imaginary parts go
@@ -2023,21 +2175,32 @@ fn fock_response_q(
             continue;
         }
         // This channel's response density, not the total: exchange contracts `ΔP^σ(0,T)`.
-        let Some((ptr, pti)) = spin.get(t) else {
-            continue;
-        };
+        //
+        // The two blocks read two different densities. At `q ≠ 0` the response is not Hermitian
+        // from cell to cell — `ΔP(0,−T)` is the transpose of a block displaced by `T`, which
+        // carries `e^{iq·T}` — so `F(−T)` cannot be filled from `ΔP(0,T)`.
+        let weight = scale * pair.exchange_scale;
+        let forward = spin.get(t);
+        let backward = spin.get(neg_t);
         for mu in 0..na {
             for la in 0..nb {
-                let mut acc = [0.0_f64; 2];
+                let mut there = [0.0_f64; 2];
+                let mut back = [0.0_f64; 2];
                 for nu in 0..na {
                     for si in 0..nb {
-                        let w = te.two_e(mu, nu, la, si) * pair.exchange_scale;
-                        acc[0] += scale * ptr[(oa + nu, ob + si)] * w;
-                        acc[1] += scale * pti[(oa + nu, ob + si)] * w;
+                        let w = te.two_e(mu, nu, la, si) * weight;
+                        if let Some((re, im)) = forward {
+                            there[0] += re[(oa + nu, ob + si)] * w;
+                            there[1] += im[(oa + nu, ob + si)] * w;
+                        }
+                        if let Some((re, im)) = backward {
+                            back[0] += re[(ob + si, oa + nu)] * w;
+                            back[1] += im[(ob + si, oa + nu)] * w;
+                        }
                     }
                 }
-                out.add(t, oa + mu, ob + la, [-acc[0], -acc[1]]);
-                out.add(neg_t, ob + la, oa + mu, [-acc[0], -acc[1]]);
+                out.add(t, oa + mu, ob + la, [-there[0], -there[1]]);
+                out.add(neg_t, ob + la, oa + mu, [-back[0], -back[1]]);
             }
         }
     }
@@ -2397,6 +2560,30 @@ fn bare_and_skeleton(
                         for k in 0..basis.atom_norb[a] {
                             target.add(ImageOffset::origin(), off + k, off + k, [-g[0], -g[1]]);
                         }
+                    }
+                }
+            }
+        }
+        if let Some(s) = &lr.surface {
+            s.add_skeleton(|i, j, v| skeleton.add(i, j, v[0], v[1]));
+            for c in 0..nat {
+                for axis in 0..3 {
+                    let f = s.fock_of_displacement(c, axis);
+                    for target in bare.iter_mut() {
+                        target[3 * c + axis].add_onsite(&f);
+                    }
+                }
+            }
+        }
+    }
+
+    // An atom carries its basis functions through the external potential, `+F·R` on its diagonal.
+    if let Some(field) = options.electric_field {
+        for (a, off) in basis.atom_offset.iter().enumerate() {
+            for (axis, f) in field.to_array().into_iter().enumerate() {
+                for target in bare.iter_mut() {
+                    for k in 0..basis.atom_norb[a] {
+                        target[3 * a + axis].add(ImageOffset::origin(), off + k, off + k, [f, 0.0]);
                     }
                 }
             }

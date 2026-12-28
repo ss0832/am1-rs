@@ -22,15 +22,15 @@ from ase import Atoms  # noqa: E402
 
 from am1_rs.ase import AM1  # noqa: E402
 
-# Two hydrogens per cell at equal spacing: no dimerization, so the folded band is half filled.
+# A dense layer of zinc, whose s and p bands overlap.
 METAL = dict(
-    numbers=[1, 1],
-    positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
-    cell=[[20.0, 0, 0], [0, 20.0, 0], [0, 0, 3.0]],
-    pbc=[False, False, True],
+    numbers=[30],
+    positions=[[0.0, 0.0, 0.0]],
+    cell=[[2.4, 0, 0], [-1.2, 2.0784, 0], [0, 0, 12.0]],
+    pbc=[True, True, False],
 )
-# Dimerized: a wide gap, and the same atom count.
-GAPPED = dict(METAL, positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[[20.0, 0, 0], [0, 20.0, 0], [0, 0, 4.0]])
+# A chain of hydrogen molecules: a wide gap.
+GAPPED = dict(numbers=[1, 1], pbc=[False, False, True], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[[20.0, 0, 0], [0, 20.0, 0], [0, 0, 4.0]])
 
 
 def _args(system):
@@ -39,7 +39,7 @@ def _args(system):
 
 def test_a_half_filled_band_raises_rather_than_answering():
     with pytest.raises(ValueError) as excinfo:
-        native.pbc_hessian(*_args(METAL), kpts=(1, 1, 6))
+        native.pbc_hessian(*_args(METAL), kpts=(3, 3, 1))
 
     message = str(excinfo.value)
     # The message has to locate the problem and say what to do, or it is just a refusal.
@@ -74,23 +74,23 @@ def test_the_escape_hatch_reproduces_the_old_behaviour():
     between an error and a known-wrong answer, not between two accuracies.
     """
     with pytest.raises(ValueError):
-        native.pbc_hessian(*_args(METAL), kpts=(1, 1, 6))
+        native.pbc_hessian(*_args(METAL), kpts=(3, 3, 1))
 
-    r = native.pbc_hessian(*_args(METAL), kpts=(1, 1, 6), allow_fractional_occupations=True)
-    assert r["ndof"] == 6
+    r = native.pbc_hessian(*_args(METAL), kpts=(3, 3, 1), allow_fractional_occupations=True)
+    assert r["ndof"] == 3
     assert np.isfinite(np.asarray(r["hessian_ev_per_angstrom2"])).all()
 
 
 def test_dfpt_refuses_the_same_state():
     """Two response paths, two different failure modes, one diagnosis."""
     with pytest.raises(ValueError) as excinfo:
-        native.dfpt(*_args(METAL), [[0.0, 0.0, 0.0]], kpts=(1, 1, 6))
+        native.dfpt(*_args(METAL), [[0.0, 0.0, 0.0]], kpts=(3, 3, 1))
     assert "DFPT" in str(excinfo.value)
 
     r = native.dfpt(
-        *_args(METAL), [[0.0, 0.0, 0.0]], kpts=(1, 1, 6), allow_fractional_occupations=True
+        *_args(METAL), [[0.0, 0.0, 0.0]], kpts=(3, 3, 1), allow_fractional_occupations=True
     )
-    assert len(r["frequencies_cm"][0]) == 6
+    assert len(r["frequencies_cm"][0]) == 3
 
 
 def test_the_ase_calculator_carries_the_switch():
@@ -102,10 +102,10 @@ def test_the_ase_calculator_carries_the_switch():
     atoms = Atoms(numbers=METAL["numbers"], positions=METAL["positions"],
                   cell=METAL["cell"], pbc=METAL["pbc"])
 
-    atoms.calc = AM1(kpts=(1, 1, 6))
+    atoms.calc = AM1(kpts=(3, 3, 1))
     with pytest.raises(ValueError):
         atoms.calc.get_hessian(atoms)
 
-    atoms.calc = AM1(kpts=(1, 1, 6), allow_fractional_occupations=True)
+    atoms.calc = AM1(kpts=(3, 3, 1), allow_fractional_occupations=True)
     h = atoms.calc.get_hessian(atoms)
-    assert np.asarray(h).shape == (6, 6)
+    assert np.asarray(h).shape == (3, 3)

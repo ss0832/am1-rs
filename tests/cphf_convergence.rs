@@ -103,3 +103,85 @@ fn a_charged_species_cphf_converges() {
     );
     eprintln!("    NH3+    max |analytic - numerical| = {d:.3e} eV/Bohr^2");
 }
+
+/// Turning the open shell of a linear radical about its axis costs nothing, so the response has no
+/// definite component along that rotation. Conjugate gradients amplified round-off there: the solve
+/// failed, or gave triplet acetylene frequencies up to 116 cm-1 off that changed as it was turned
+/// about its own axis.
+#[test]
+fn linear_open_shells_have_the_same_frequencies_at_every_angle() {
+    use am1_rs::math::Vec3;
+    use am1_rs::system::Atom;
+    let params = Am1Parameters::standard().unwrap();
+    for (name, atoms, charge, multiplicity, want) in [
+        (
+            "acetylene, triplet",
+            vec![(6, 0.648051), (6, -0.648051), (1, 1.703785), (1, -1.703785)],
+            0.0,
+            3,
+            vec![-867.6, -578.6, 602.4, 863.0, 1896.7, 3423.0, 3460.2],
+        ),
+        (
+            "CS2 anion",
+            vec![(16, 1.4993), (6, 0.0), (16, -1.4993)],
+            -1.0,
+            2,
+            vec![247.7, 443.4, 618.0, 1265.6],
+        ),
+    ] {
+        let options = Am1Options {
+            charge,
+            multiplicity,
+            ..Am1Options::default()
+        };
+        for degrees in [0.0_f64, 15.0, 37.0, 90.0] {
+            // About the axis, by way of an axis that is itself turned.
+            let (s, c) = degrees.to_radians().sin_cos();
+            let axis = Vec3::new(s * 0.6, c * 0.6, 0.8);
+            let molecule = Molecule::new(
+                atoms
+                    .iter()
+                    .map(|&(z, r)| Atom {
+                        z,
+                        position: axis * (r / 0.529_177_210_9),
+                    })
+                    .collect(),
+            );
+            let v = am1_rs::vibrational_analysis(&molecule, &params, &options, 1.0e-3).unwrap();
+            assert_eq!(v.frequencies_cm.len(), want.len(), "{name}");
+            for (got, want) in v.frequencies_cm.iter().zip(&want) {
+                assert!(
+                    (got - want).abs() < 1.0,
+                    "{name} at {degrees}: {:?}",
+                    v.frequencies_cm
+                );
+            }
+        }
+    }
+}
+
+/// A linear radical, bent by a little: turning the hole about the axis costs next to nothing and is
+/// pushed by next to nothing, and what that adds to the second derivatives is finite. It was left
+/// out, 0.13 eV/Å² of it.
+#[test]
+fn a_radical_that_is_almost_linear_has_the_hessian_of_its_forces() {
+    let params = Am1Parameters::standard().unwrap();
+    let options = Am1Options {
+        multiplicity: 2,
+        e_tol: 1.0e-11,
+        p_tol: 1.0e-10,
+        ..Am1Options::default()
+    };
+    for bend in [0.003, 0.01] {
+        let xyz = format!("3\n\nN 0 0 0\nC {bend} 0 1.2\nO 0 0 2.4\n");
+        let mol = Molecule::from_xyz_str(&xyz, 0.0).unwrap();
+        let ana = analytic_hessian(&mol, &params, &options, 1.0e-3).unwrap();
+        let num = numerical_hessian(&mol, &params, &options, 1.0e-3).unwrap();
+        for i in 0..9 {
+            for j in 0..9 {
+                let d = (ana[(i, j)] - num[(i, j)]).abs();
+                assert!(d < 1.0e-3, "bent by {bend}: [{i}][{j}] off by {d} eV/Bohr²");
+            }
+        }
+    }
+}

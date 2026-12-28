@@ -32,10 +32,19 @@
 //!
 //! # What it costs, stated
 //!
-//! This is an **approximation**, controlled by one parameter and off by default. The neglected
-//! terms are the dipole and quadrupole channels beyond the cutoff, which fall as `(d/R)²`, so the
-//! error shrinks quadratically as the cutoff grows. `tests/farfield.rs` measures it against the
-//! unscreened calculation rather than bounding it by argument.
+//! This is an **approximation**, controlled by one parameter and off by default. A pair beyond the
+//! cutoff leaves the pair list altogether. What it loses is
+//!
+//! * the dipole and quadrupole channels, which fall as `(d/R)` and `(d/R)²` relative to the
+//!   monopoles and dominate the error for polar molecules;
+//! * exchange, small unless the pair is conjugated;
+//! * the resonance integrals, the penetration terms and the Gaussians of the core repulsion, which
+//!   fall exponentially and are nothing at 12 Bohr. Closer in they are bonds: an aniline with a
+//!   cutoff of 4 Bohr came out 157 kcal/mol too stable. A cutoff below [`SHORTEST_CUTOFF`] is an
+//!   error.
+//!
+//! The energy makes a step when a pair crosses the cutoff, of the size of what it loses.
+//! `tests/farfield.rs` measures all of this against the unscreened calculation.
 //!
 //! The pair sum here is still `O(N²)` — it visits every distant pair — but with a per-pair cost
 //! roughly a hundred times smaller. That moves the crossover; it does not remove the exponent.
@@ -70,10 +79,13 @@
 //! range anybody runs. If that range changes, the measurement is the thing to redo first.
 
 use crate::constants::AM1_EV;
-use crate::error::Result;
+use crate::error::{Am1Error, Result};
 use crate::math::Vec3;
 use crate::params::Am1Parameters;
 use crate::system::Molecule;
+
+/// The smallest separation (Bohr) at which a pair may be reduced to its monopoles.
+pub const SHORTEST_CUTOFF: f64 = 12.0;
 
 /// The atoms' positions and monopole parameters, prepared for the far-field sum.
 #[derive(Clone, Debug)]
@@ -85,8 +97,6 @@ pub struct FarField {
     pub core_charges: Vec<f64>,
     /// Separation beyond which a pair is treated as a monopole (Bohr).
     pub cutoff: f64,
-    /// Minimum-image cell, when the system is periodic.
-    cell: Option<crate::lattice::Lattice>,
 }
 
 impl FarField {
@@ -94,6 +104,8 @@ impl FarField {
     ///
     /// Returns `None` for `cutoff <= 0`, which is how a caller asks for the exact (unscreened)
     /// treatment.
+    ///
+    /// For a molecule: a cell's pairs have images, and its sums are completed another way.
     pub fn new(molecule: &Molecule, params: &Am1Parameters, cutoff: f64) -> Result<Option<Self>> {
         // Negated `>` rather than `<=`, deliberately: a NaN cutoff must disable the far field,
         // and `NaN <= 0.0` is false while `!(NaN > 0.0)` is true. Clippy flags the idiom because
@@ -101,6 +113,11 @@ impl FarField {
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(cutoff > 0.0) {
             return Ok(None);
+        }
+        if molecule.cell.is_some_and(|c| c.n_periodic() > 0) {
+            return Err(Am1Error::InvalidInput(
+                "the far field is for molecules, not periodic cells".into(),
+            ));
         }
         let mut rho0 = Vec::with_capacity(molecule.atoms.len());
         let mut core_charges = Vec::with_capacity(molecule.atoms.len());
@@ -114,18 +131,7 @@ impl FarField {
             rho0,
             core_charges,
             cutoff,
-            cell: molecule.cell,
         }))
-    }
-
-    /// Separation between two atoms, honouring the minimum image under a cell.
-    #[inline]
-    fn separation(&self, a: usize, b: usize) -> Vec3 {
-        let d = self.positions[b] - self.positions[a];
-        match &self.cell {
-            Some(cell) => cell.minimum_image(d),
-            None => d,
-        }
     }
 
     /// Build a Barnes–Hut tree over the atoms, for an `O(N log N)` far field.
@@ -139,33 +145,38 @@ impl FarField {
         FarFieldTree::build(self, theta)
     }
 
-    /// `V_a = Σ_{b : |R_ab| > cutoff} γ_ab(R) Q_b`, in eV per unit charge.
-    ///
-    /// The self term is excluded: an atom does not interact with itself through this channel.
-    pub fn potential(&self, charges: &[f64]) -> Vec<f64> {
+    /// `f(a, b, delta, r², η)` over every far pair, both ways round, folded per first atom.
+    fn per_atom<T: Copy + Send + Sync + std::ops::AddAssign>(
+        &self,
+        zero: T,
+        f: impl Fn(usize, usize, Vec3, f64) -> T + Sync,
+    ) -> Vec<T> {
         use rayon::prelude::*;
-        let _t = crate::timing::Timer::start("farfield:potential");
         let n = self.positions.len();
+        let eta = |a: usize, b: usize| self.rho0[a] + self.rho0[b];
         let cut2 = self.cutoff * self.cutoff;
         (0..n)
             .into_par_iter()
             .map(|a| {
-                let mut acc = 0.0;
-                for b in 0..n {
-                    if b == a {
-                        continue;
-                    }
-                    let d = self.separation(a, b);
+                let mut acc = zero;
+                for b in (0..n).filter(|&b| b != a) {
+                    let d = self.positions[b] - self.positions[a];
                     let r2 = d.norm2();
-                    if r2 <= cut2 {
-                        continue;
+                    if r2 > cut2 {
+                        acc += f(a, b, d, (r2 + eta(a, b).powi(2)).sqrt());
                     }
-                    let eta = self.rho0[a] + self.rho0[b];
-                    acc += AM1_EV / (r2 + eta * eta).sqrt() * charges[b];
                 }
                 acc
             })
             .collect()
+    }
+
+    /// `V_a = Σ_{b : |R_ab| > cutoff} γ_ab(R) Q_b`, in eV per unit charge.
+    ///
+    /// An atom does not interact with itself through this channel.
+    pub fn potential(&self, charges: &[f64]) -> Vec<f64> {
+        let _t = crate::timing::Timer::start("farfield:potential");
+        self.per_atom(0.0, |_, b, _, s| AM1_EV / s * charges[b])
     }
 
     /// `∂/∂R_c` of `½ Σ_ab Q_a Q_b γ_ab`, restricted to far pairs — eV/Bohr, per atom.
@@ -173,60 +184,10 @@ impl FarField {
     /// Hellmann–Feynman at the converged density: the explicit position derivative only, because
     /// the density-response term vanishes at a stationary point.
     pub fn gradient(&self, charges: &[f64]) -> Vec<Vec3> {
-        use rayon::prelude::*;
-        let n = self.positions.len();
-        let cut2 = self.cutoff * self.cutoff;
-        (0..n)
-            .into_par_iter()
-            .map(|a| {
-                let mut acc = Vec3::zero();
-                for b in 0..n {
-                    if b == a {
-                        continue;
-                    }
-                    let d = self.separation(a, b);
-                    let r2 = d.norm2();
-                    if r2 <= cut2 {
-                        continue;
-                    }
-                    let eta = self.rho0[a] + self.rho0[b];
-                    let s = (r2 + eta * eta).sqrt();
-                    // d/dR_a [ 1/s ] = +d/s³ with d = R_b − R_a.
-                    acc += d * (AM1_EV / (s * s * s) * charges[b]);
-                }
-                acc * charges[a]
-            })
-            .collect()
-    }
-
-    /// `∂/∂ε_αβ` of `½ Σ_ab Q_a Q_b γ_ab` over far pairs — the virial the periodic stress needs.
-    pub fn virial(&self, charges: &[f64]) -> [[f64; 3]; 3] {
-        let n = self.positions.len();
-        let cut2 = self.cutoff * self.cutoff;
-        let mut virial = [[0.0_f64; 3]; 3];
-        for a in 0..n {
-            for b in 0..n {
-                if b == a {
-                    continue;
-                }
-                let d = self.separation(a, b);
-                let r2 = d.norm2();
-                if r2 <= cut2 {
-                    continue;
-                }
-                let eta = self.rho0[a] + self.rho0[b];
-                let s = (r2 + eta * eta).sqrt();
-                // ½ from the double count over ordered pairs; f = dE/d(delta).
-                let w = -0.5 * AM1_EV / (s * s * s) * charges[a] * charges[b];
-                let dv = [d.x, d.y, d.z];
-                for (alpha, row) in virial.iter_mut().enumerate() {
-                    for (beta, v) in row.iter_mut().enumerate() {
-                        *v += w * dv[alpha] * dv[beta];
-                    }
-                }
-            }
-        }
-        virial
+        // d/dR_a [ 1/s ] = +d/s³ with d = R_b − R_a.
+        self.per_atom(Vec3::zero(), |a, b, d, s| {
+            d * (AM1_EV / (s * s * s) * charges[a] * charges[b])
+        })
     }
 
     /// How many pairs the cutoff sends to the monopole treatment, and how many stay exact.
@@ -235,19 +196,8 @@ impl FarField {
     /// rather than inferring it from the cutoff.
     pub fn pair_counts(&self) -> (usize, usize) {
         let n = self.positions.len();
-        let cut2 = self.cutoff * self.cutoff;
-        let mut far = 0;
-        let mut near = 0;
-        for a in 0..n {
-            for b in (a + 1)..n {
-                if self.separation(a, b).norm2() > cut2 {
-                    far += 1;
-                } else {
-                    near += 1;
-                }
-            }
-        }
-        (near, far)
+        let far = self.per_atom(0usize, |_, _, _, _| 1).iter().sum::<usize>() / 2;
+        ((n * n.saturating_sub(1) / 2).saturating_sub(far), far)
     }
 }
 
@@ -276,7 +226,7 @@ impl FarField {
 /// evaluates *the same pair kernel it always did*, against a shorter list of partners.
 ///
 /// That is the property worth having: [`Self::potential`], [`Self::gradient`] and
-/// [`Self::virial`] cannot drift apart, because they are the untouched pair expressions applied to
+/// `Self::virial` cannot drift apart, because they are the untouched pair expressions applied to
 /// the same substitution. An expansion carried to different orders in three places is how an energy
 /// and its forces stop matching.
 ///
@@ -428,10 +378,7 @@ impl FarFieldTree {
             if node.end == node.start {
                 continue;
             }
-            let d = match &field.cell {
-                Some(cell) => cell.minimum_image(node.centre_geometric - field.positions[a]),
-                None => node.centre_geometric - field.positions[a],
-            };
+            let d = node.centre_geometric - field.positions[a];
             let dist = d.norm();
             // Accept only if the whole node is beyond the cutoff *and* it subtends a small enough
             // angle. Both conditions, because either alone admits a node that is partly near.
@@ -486,7 +433,7 @@ impl FarFieldTree {
                         if b == a {
                             continue;
                         }
-                        let sep = field.separation(a, b);
+                        let sep = field.positions[b] - field.positions[a];
                         if sep.norm2() <= cut * cut {
                             continue; // near field: the pair loop owns it
                         }

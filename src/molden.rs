@@ -53,7 +53,7 @@
 //! Positions in Ångström on `[Atoms] Angs`. `[GTO]` exponents are Bohr⁻², which is the atomic-unit
 //! convention every Molden writer uses for that section. `[STO]`'s `alfa`/`norm` are Å⁻¹ and
 //! Å^{−3/2}, because Molden documents that section in Ångström. Orbital energies are in Hartree,
-//! converted from the crate's eV with **its own** `27.21`, not CODATA's; see [`crate::constants`].
+//! converted from the crate's eV; see [`crate::constants`].
 
 use std::fmt::Write as _;
 
@@ -157,16 +157,19 @@ pub fn slater_overlap_matrix(molecule: &Molecule, params: &Am1Parameters) -> Res
 ///
 /// A near-null eigenvalue means the Slater basis is close to linearly dependent at this geometry
 /// — two atoms nearly on top of each other — and inverting its square root would amplify noise
-/// without bound. Those directions are dropped instead, which is the standard canonical-
-/// orthogonalization cut and is reported as an error rather than silently applied when it would
-/// remove a whole orbital's worth of basis.
+/// without bound. That is an error: leaving the direction out would write an orbital that is not
+/// there.
 fn inverse_sqrt(s: &Matrix) -> Result<Matrix> {
     let (values, vectors) = symmetric_eigen(s)?;
     let n = s.rows;
     let mut out = Matrix::zeros(n, n);
     for (k, &lambda) in values.iter().enumerate() {
         if lambda <= 1.0e-8 {
-            continue;
+            return Err(crate::Am1Error::InvalidInput(format!(
+                "the atomic orbitals are linearly dependent at this geometry (an overlap \
+                 eigenvalue is {lambda:.1e}): two atoms are nearly in the same place. The raw \
+                 coefficients can still be written, without the orthogonalization"
+            )));
         }
         let scale = 1.0 / lambda.sqrt();
         for i in 0..n {
@@ -194,6 +197,7 @@ pub fn to_molden_with(
     scf: &Am1Result,
     options: &MoldenOptions,
 ) -> Result<String> {
+    molecule.require_molecule("a Molden file")?;
     let basis = Basis::build(molecule, params)?;
     let mut out = String::with_capacity(1024 + 24 * basis.nao * basis.nao);
 

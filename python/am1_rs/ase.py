@@ -11,6 +11,7 @@ one read from an XYZ is not, without a separate calculator or a flag to remember
 
 from __future__ import annotations
 
+import copy
 import warnings
 
 import numpy as np
@@ -21,6 +22,7 @@ try:
         PropertyNotImplementedError,
         all_changes,
     )
+    from ase.data import atomic_masses
     from ase.units import Debye
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
@@ -47,6 +49,15 @@ def _join_complex(result: dict, names) -> dict:
     return result
 
 
+def _plain(value):
+    """`value` with every array as nested lists, whose `repr` says all of it."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return np.asarray(value).tolist()
+    return value
+
+
 class AM1(Calculator):
     """AM1/RM1 semiempirical calculator (ASE units: eV, eV/Å, Å, eV/Å³).
 
@@ -55,7 +66,9 @@ class AM1(Calculator):
     charge : float
         Total charge. For a periodic cell this is the charge **per cell**.
     multiplicity : int
-        Spin multiplicity (2S+1); fixes the α/β electron counts.
+        Spin multiplicity (2S+1); fixes the α/β electron counts. Initial magnetic moments on the
+        atoms are **not** read: a structure that carries some while this is 1 gets a warning, and
+        so does one with initial charges that do not add up to ``charge``.
     reference : str
         SCF reference, independent of the multiplicity: ``"auto"`` (default — RHF for a
         closed-shell singlet, UHF for an open shell), ``"rhf"`` (force restricted; requires a
@@ -64,54 +77,56 @@ class AM1(Calculator):
         ``"am1"`` (default) or ``"rm1"``.
     kpts : tuple of three int, or int, or None
         Monkhorst–Pack mesh for periodic systems. Entries along a non-periodic direction are
-        ignored, so ``kpts=(8, 8, 8)`` on a chain is an 8-point mesh, not 512. Ignored entirely
-        for a non-periodic structure.
-    smearing : float
-        Fermi–Dirac smearing width kT in **eV**, for periodic systems. Leave at 0 for a gapped
-        system; a metal will not converge without a finite width.
+        ignored, so ``kpts=(8, 8, 8)`` on a chain is an 8-point mesh, not 512. A molecule has no
+        Brillouin zone and ignores it; :meth:`get_phonons` samples through its supercell instead.
+    smearing : float or None
+        Fermi–Dirac width kT in **eV**. ``None`` is 0, sharp filling, for a cell and 0.05 with
+        ``divide_conquer``, whose common Fermi level needs a little; an explicit 0 is 0 in both.
+        A metal will not converge without a finite width. Not for the molecular SCF.
     realspace_cutoff, exchange_cutoff : float
-        Periodic real-space sum and exchange-taper cutoffs in **Bohr**. See ``docs/pbc.md``;
-        ``exchange_cutoff`` in particular is a documented approximation, not a knob whose
-        default is always right.
-    e_tol, p_tol, max_scf, mixing : float / int
-        Periodic SCF controls. The defaults suit dynamics; tighten ``e_tol``/``p_tol`` before
-        taking a finite difference of the energy, because the SCF's own convergence error does
-        not cancel between two displaced geometries.
+        Periodic real-space sum and exchange cutoffs in **Bohr**; no effect on a molecule. See
+        ``docs/pbc.md``. The exchange is never summed beyond half the distance over which the
+        density sampled on ``kpts`` repeats, so in a small cell the mesh decides.
+        ``stress`` is the derivative at the cutoff in force; for energies that follow it exactly
+        while the cell changes, give an ``exchange_cutoff`` below that limit.
+    e_tol, p_tol, max_scf, mixing : float / int or None
+        SCF controls. ``None`` keeps the default of each calculation: 1e-8 eV, 1e-7 and 200
+        iterations for the energy and forces of a molecule, 300 iterations for those of a cell,
+        tighter for the periodic responses. ``mixing`` is not
+        used by the molecular SCF.
+    cphf_max_iter, cphf_tol : int / float or None
+        The coupled-perturbed solve behind any Hessian, spectrum or response.
     allow_fractional_occupations : bool
-        Run a periodic **response** — ``get_hessian`` under a cell, ``get_born_charges``,
-        ``get_dielectric_tensor``, ``get_polarizability``, ``get_dfpt_frequencies``,
-        ``get_lo_to_frequencies`` — on a ground state whose levels are fractionally occupied.
-        Default ``False``, which raises instead.
-
-        Every one of those derives from a fixed integer occupation: there is no ``∂f/∂ε`` term in
-        the coupled-perturbed equations, so the Fermi surface cannot respond to the perturbation.
-        A partially filled band is therefore a term the equations do not have, not a small error
-        in the answer, and through 0.2.2 both response paths ran regardless and were wrong without
-        saying so.
-
-        This is **not** a switch on ``smearing``. The judgement is on the *converged occupations*,
-        so a gapped system smeared at a ``kT`` well below its gap is accepted — measured, cubic BN
-        on a 4×4×4 mesh at ``smearing=0.3`` passes. Widening ``kT`` is what pushes occupations
-        away from integer; a finer ``kpts`` is the remedy that does not.
+        Run a periodic **response** on a ground state whose levels are fractionally occupied
+        instead of raising. The response equations have no term for a change of occupation, so
+        the answer is then missing one. ``smearing`` as such is no obstacle: what counts is the
+        converged occupations, and a gapped system smeared well below its gap has whole ones.
     divide_conquer : bool
-        Solve with divide-and-conquer instead of one global diagonalization. For large molecules
-        only — the crossover against the full SCF is a few hundred atoms — and molecular systems
-        only for now. ``core_size`` and ``buffer_radius`` (Bohr) control it; increase
+        Solve with divide-and-conquer instead of one global diagonalization, for energies, forces,
+        stress and :meth:`optimize`. For large systems only — the crossover against the full SCF
+        is a few hundred atoms. ``core_size`` and ``buffer_radius`` (Bohr) control it; increase
         ``buffer_radius`` until the property you care about stops moving. A ``RuntimeWarning``
         is raised if the system turns out to have too small a gap for the method's assumption
-        that the density matrix decays with distance. See :func:`am1_rs.native.divide_conquer`.
+        that the density matrix decays with distance. Everything else (Hessians, phonons, k
+        points) needs the full SCF and says so. See :func:`am1_rs.native.divide_conquer`.
+    core_size, buffer_radius, gap_warn_ev, multipole_cutoff
+        The settings of ``divide_conquer``; ``multipole_cutoff`` (Bohr) works for the molecular SCF
+        too.
+    field : sequence of three float or None
+        Uniform external electric field in **V/Å**. Under a cell it has to be orthogonal to every
+        periodic lattice vector; along one, see :meth:`get_finite_field`.
 
-    Charge, multiplicity, reference and method may be supplied **either** here at construction
-    (the default for every structure this calculator evaluates) **or** per structure at
-    calculation time via ``atoms.info``: ``atoms.info["charge"]`` /
-    ``atoms.info["multiplicity"]`` / ``atoms.info["reference"]`` / ``atoms.info["method"]``
-    override the constructor values for that structure. Changing any of them re-triggers the
-    calculation (cached results are invalidated).
+    An unknown keyword is an error. A setting that would change the answer and that a method
+    cannot honour is an error too, never ignored.
+
+    ``charge``, ``multiplicity``, ``reference``, ``method`` and ``field`` may be supplied
+    **either** here (the default for every structure this calculator evaluates) **or** per
+    structure via ``atoms.info`` under the same names, which wins. Changing any setting, here
+    with ``set`` or there, invalidates every cached result.
 
     Populates ``results`` with ``energy`` (eV), ``free_energy`` (eV), ``forces`` (eV/Å),
-    ``charges`` (Mulliken, e) and, for a molecule, ``dipole`` (e·Å). Periodic structures also
-    get ``stress`` (Voigt 6-vector). Use :meth:`get_hessian` for the analytic Cartesian Hessian
-    (eV/Å², molecular only).
+    ``charges`` (Mulliken, e) and, for a molecule not divided, ``dipole`` (e·Å). Periodic structures also
+    get ``stress`` (Voigt 6-vector, eV/Å³).
 
     Notes
     -----
@@ -119,11 +134,11 @@ class AM1(Calculator):
     optimizers and molecular-dynamics drivers use ``free_energy`` because that — not E — is the
     quantity whose derivative the forces are.
 
-    For a slab or a chain the stress is reported per unit **area** or **length** (eV/Å², eV/Å)
-    rather than per volume, because a non-periodic direction has no extent to divide by. The
-    components touching a non-periodic axis are exactly zero. This means the Voigt vector is
-    *not* an ASE 3D stress for those systems: use it for analysis, and do not hand it to a
-    variable-cell driver, which assumes 3D.
+    ``stress`` is ASE's: the strain derivative of the energy over the volume of the cell, for a
+    slab or a chain too, where the volume counts the vacuum. That is what ASE's cell filters and
+    barostats multiply back out. The components touching a non-periodic axis are exactly zero.
+    ``results["stress_per_measure"]`` is the same per unit of what is periodic (eV/Å² for a slab,
+    eV/Å for a chain), which does not depend on the vacuum.
     """
 
     implemented_properties = [
@@ -141,83 +156,60 @@ class AM1(Calculator):
         "reference": "auto",
         "method": "am1",
         "kpts": (1, 1, 1),
-        "smearing": 0.0,
+        "smearing": None,
         "realspace_cutoff": 40.0,
         "exchange_cutoff": 20.0,
-        "e_tol": 1.0e-8,
-        "p_tol": 1.0e-7,
-        "max_scf": 300,
-        "mixing": 0.3,
-        # The coupled-perturbed solve behind any Hessian, infrared spectrum or phonon. `None`
-        # keeps the crate defaults; these were private constants through 0.2.2, so a system whose
-        # response needed more passes could not be given them from here at all.
+        "e_tol": None,
+        "p_tol": None,
+        "max_scf": None,
+        "mixing": None,
         "cphf_max_iter": None,
         "cphf_tol": None,
-        # Run a periodic *response* even when the ground state has fractionally occupied levels.
-        # A calculator parameter rather than an argument to each `get_*`, because it is a property
-        # of the system being outside what the equations cover, not of the question being asked --
-        # a structure that needs it needs it for the Hessian, the Born charges and DFPT alike.
-        #
-        # The default refuses. Every response path derives from a fixed integer occupation, and
-        # through 0.2.2 they ran anyway and were wrong without saying so. This does not gate
-        # smearing: the judgement is on the converged occupations, so a gapped system smeared well
-        # below its gap is accepted.
         "allow_fractional_occupations": False,
         "divide_conquer": False,
         "core_size": 12,
         "buffer_radius": 11.0,
         "gap_warn_ev": 0.5,
         "multipole_cutoff": None,
-        # Uniform external electric field in ASE units, V/Å. Molecular only.
         "field": None,
     }
 
-    # ------------------------------------------------------------------------------- units
-    #: 1 Bohr in Ångström, as *this model* defines it. The crate deliberately uses MOPAC7's
-    #: ``a0 = 0.529167`` rather than CODATA, so the field conversion has to use the same one or a
-    #: field set in V/Å would not be the field the model applies.
+    #: ``Calculator.set`` then drops the results of the old parameters.
+    discard_results_on_any_change = True
+
+    #: The model's own Bohr and Hartree, so that a field in V/Å is the field the model applies.
     _BOHR = native.constants()["bohr_to_angstrom"]
     _HARTREE = native.constants()["hartree_to_ev"]
 
-    def _field_au(self, atoms=None):
-        """The external field in atomic units, which is what the native surface takes.
-
-        ASE's convention for a field is **V/Å**, i.e. eV per (e·Å). The native layer takes
-        Hartree per (e·Bohr). Converting here, once, is what keeps ``field=0.01`` meaning the same
-        physical field on both surfaces.
-        """
-        field = self.parameters.get("field")
-        info = getattr(atoms, "info", None) if atoms is not None else None
-        if info and "field" in info:
-            field = info["field"]
-        if field is None:
-            return None
-        f = np.asarray(field, dtype=float).reshape(-1)
-        if f.size != 3:
-            raise ValueError(f"field must have three components, got {f.size}")
-        # eV/(e·Å) → eV/(e·Bohr) → Hartree/(e·Bohr).
-        return (f * self._BOHR / self._HARTREE).tolist()
-
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        # Last (charge, multiplicity, reference, method) actually used, for cache invalidation
-        # against per-structure `atoms.info` overrides, which ASE's own machinery cannot see.
+        if kwargs.get("restart") is not None:
+            raise TypeError("AM1 has no restart files; save the Atoms, which carry the results")
+        # Last state actually used, for cache invalidation against per-structure `atoms.info`
+        # overrides, which ASE's own machinery cannot see.
         self._last_state = None
-        self._warned_charged_cell = False
-        # The lazy `get_*` results, keyed on the geometry and the resolved state. Deliberately
-        # *not* `self.results`: see `_cached`.
+        self._warned: set[str] = set()
+        # The lazy `get_*` results. Deliberately *not* `self.results`: see `_cached`.
         self._extra_cache: dict = {}
         # Set by `set_atoms`, which ASE calls from `atoms.calc = calc`.
         self._bound_atoms = None
+        super().__init__(**kwargs)
+
+    def set(self, **kwargs):
+        """Change parameters. Returns the ones that changed, and drops all results if any did."""
+        unknown = sorted(set(kwargs) - set(self.default_parameters))
+        if unknown:
+            raise TypeError(
+                f"AM1 has no parameter {', '.join(map(repr, unknown))}; it has "
+                f"{', '.join(self.default_parameters)}"
+            )
+        return super().set(**kwargs)
 
     def set_atoms(self, atoms):
         """ASE calls this from ``atoms.calc = calc``; that is the only reason it exists.
 
         Kept in its **own** attribute rather than assigned to ``self.atoms``. ASE's
         ``Calculator.calculate`` deliberately stores a *copy* there, because ``check_state``
-        compares it against the live object to decide whether the geometry moved — parking a live
-        reference in ``self.atoms`` would make every comparison a comparison of an object with
-        itself, and the standard properties would never invalidate.
+        compares it against the live object to decide whether the geometry moved.
         """
         self._bound_atoms = atoms
 
@@ -228,7 +220,7 @@ class AM1(Calculator):
 
     @property
     def multiplicity(self) -> int:
-        return int(self.parameters["multiplicity"])
+        return self.parameters["multiplicity"]
 
     @property
     def reference(self) -> str:
@@ -238,152 +230,128 @@ class AM1(Calculator):
     def method(self) -> str:
         return str(self.parameters["method"])
 
+    def _au(self, field):
+        """A field in V/Å, ASE's unit, as Hartree per e·Bohr, the native one."""
+        f = np.asarray(field, dtype=float)
+        if f.shape != (3,):
+            raise ValueError(f"field must have three components, got shape {f.shape}")
+        return tuple((f * self._BOHR / self._HARTREE).tolist())
+
     def _resolve_state(self, atoms):
         """Effective ``(charge, multiplicity, reference, method, field)`` for ``atoms``.
 
-        Per-structure ``atoms.info`` entries take precedence over the values passed to the
-        constructor, so either entry point works. The field is included because it changes the
-        answer exactly as the charge does, and leaving it out of the state would let a cached
-        result survive a field change.
+        Per-structure ``atoms.info`` entries take precedence over the calculator's parameters.
+        The field, in atomic units, is included because it changes the answer exactly as the
+        charge does.
         """
-        p = self.parameters
-        charge = p["charge"]
-        multiplicity = p["multiplicity"]
-        reference = p["reference"]
-        method = p["method"]
-        info = getattr(atoms, "info", None) if atoms is not None else None
-        if info:
-            if "charge" in info:
-                charge = info["charge"]
-            if "multiplicity" in info:
-                multiplicity = info["multiplicity"]
-            if "reference" in info:
-                reference = info["reference"]
-            if "method" in info:
-                method = info["method"]
-        field = self._field_au(atoms)
+        given = {
+            name: self.parameters[name]
+            for name in ("charge", "multiplicity", "reference", "method", "field")
+        }
+        info = getattr(atoms, "info", None) or {}
+        given.update({name: info[name] for name in given if name in info})
+        reference = str(given["reference"]).strip().lower()
+        names = {
+            "auto": ("auto", ""),
+            "rhf": ("rhf", "r", "restricted"),
+            "uhf": ("uhf", "u", "unrestricted"),
+        }
+        for name, spellings in names.items():
+            if reference in spellings:
+                reference = name
+                break
+        else:
+            raise ValueError(
+                f"invalid reference {given['reference']!r}: expected 'auto', 'rhf' or 'uhf'"
+            )
+        multiplicity = given["multiplicity"]
+        if multiplicity != int(multiplicity) or multiplicity < 1:
+            raise ValueError(f"multiplicity must be 1, 2, 3, ..., got {multiplicity!r}")
+        if reference == "rhf" and multiplicity > 1:
+            raise ValueError(
+                f"reference='rhf' has no unpaired electrons, and multiplicity {multiplicity} has"
+            )
         return (
-            float(charge),
+            float(given["charge"]),
             int(multiplicity),
-            str(reference),
-            str(method),
-            None if field is None else tuple(field),
+            reference,
+            str(given["method"]),
+            None if given["field"] is None else self._au(given["field"]),
         )
 
     def _kpts(self):
         kpts = self.parameters["kpts"]
         if kpts is None:
             return (1, 1, 1)
-        if np.isscalar(kpts):
-            return (int(kpts),) * 3
-        kpts = tuple(int(k) for k in kpts)
-        if len(kpts) != 3:
-            raise ValueError(f"kpts must be three integers, got {kpts!r}")
-        return kpts
+        if np.ndim(kpts) == 0:
+            kpts = (kpts,) * 3
+        return native._counts(kpts, "kpts")
 
-    def check_state(self, atoms, tol=1e-15):
-        """Force a recompute when an ``atoms.info`` override changes even if geometry does not.
+    def _given(self, *names):
+        """The parameters among ``names`` that were given; the others keep the native default."""
+        return {n: self.parameters[n] for n in names if self.parameters[n] is not None}
 
-        Constructor-level parameters are handled by ASE (``Calculator.set`` resets the cache),
-        and geometry, cell and ``pbc`` by ``compare_atoms``. Only the ``atoms.info`` overrides
-        are invisible to both.
-        """
-        system_changes = super().check_state(atoms, tol=tol)
-        state = self._resolve_state(atoms)
-        if (
-            self._last_state is not None
-            and state != self._last_state
-            and "charge" not in system_changes
-        ):
-            system_changes = system_changes + ["charge"]
-        return system_changes
+    def _warn_once(self, kind, message):
+        """Once per calculator, not once per step: a warning repeated on every step of a
+        molecular dynamics run is a warning nobody reads."""
+        if kind not in self._warned:
+            self._warned.add(kind)
+            warnings.warn(message, RuntimeWarning, stacklevel=3)
 
-    # ------------------------------------------------------------------------------ calculate
-    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-        super().calculate(atoms, properties, system_changes)
-        state = self._resolve_state(self.atoms)
-        self._last_state = state
-        if self.parameters["divide_conquer"]:
-            # Periodic too, since 0.2.1: the subsystem buffers are built from the image-aware
-            # pair list, so a buffer can wrap through the cell boundary.
-            self._calculate_divide_conquer(state, properties)
-        elif self.atoms.pbc.any():
-            self._calculate_periodic(state)
-        else:
-            self._calculate_molecular(state, properties)
+    def _check_state_of(self, r):
+        """Warn of what a result says about its own state."""
+        if r.get("charged_cell_warning"):
+            self._warn_once("charge", r["charged_cell_warning"])
+        if r.get("stable") is False:
+            self._warn_once(
+                "stable",
+                "this is not the electronic ground state: a lower one exists that the SCF did not "
+                "reach",
+            )
 
-    def _calculate_divide_conquer(self, state, properties):
-        charge, multiplicity, reference, method, field = state
-        periodic = bool(self.atoms.pbc.any())
-        r = native.divide_conquer(
-            self.atoms.get_atomic_numbers(),
-            self.atoms.get_positions(),
+    def _molecular_settings(self, atoms):
+        """The arguments of every molecular calculation on ``atoms``."""
+        if self.parameters["smearing"]:
+            raise ValueError(
+                "the molecular SCF has whole occupations; smearing is for a periodic cell or "
+                "divide_conquer=True"
+            )
+        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
+        return dict(
+            numbers=atoms.get_atomic_numbers(),
+            positions=atoms.get_positions(),
             charge=charge,
             multiplicity=multiplicity,
             reference=reference,
             method=method,
-            core_size=self.parameters["core_size"],
-            buffer_radius=self.parameters["buffer_radius"],
-            smearing_ev=self.parameters["smearing"] or 0.05,
-            e_tol=self.parameters["e_tol"],
-            p_tol=self.parameters["p_tol"],
-            max_scf=self.parameters["max_scf"],
-            mixing=self.parameters["mixing"],
-            gap_warn_ev=self.parameters["gap_warn_ev"],
-            forces="forces" in properties,
-            multipole_cutoff=self.parameters["multipole_cutoff"],
             electric_field=field,
-            cell=np.asarray(self.atoms.get_cell(), dtype=float) if periodic else None,
-            pbc=self.atoms.pbc if periodic else None,
+            **self._given("max_scf", "e_tol", "p_tol", "multipole_cutoff"),
+        )
+
+    def _cell_settings(self, atoms):
+        """The arguments of every periodic calculation on ``atoms``."""
+        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
+        if self.parameters["multipole_cutoff"] is not None:
+            raise ValueError("multipole_cutoff is for molecules")
+        return dict(
+            numbers=atoms.get_atomic_numbers(),
+            positions=atoms.get_positions(),
+            cell=self._cell(atoms),
+            pbc=atoms.pbc,
+            kpts=self._kpts(),
+            charge=charge,
+            multiplicity=multiplicity,
+            unrestricted=reference == "uhf",
+            method=method,
+            smearing_ev=self.parameters["smearing"] or 0.0,
             realspace_cutoff=self.parameters["realspace_cutoff"],
             exchange_cutoff=self.parameters["exchange_cutoff"],
+            electric_field=field,
+            **self._given("e_tol", "p_tol", "max_scf", "mixing"),
         )
-        self.results["energy"] = r["energy_ev"]
-        self.results["free_energy"] = r["free_energy_ev"]
-        if "forces_ev_per_angstrom" in r:
-            self.results["forces"] = np.asarray(r["forces_ev_per_angstrom"], dtype=float)
-        self.results["charges"] = np.asarray(r["charges"], dtype=float)
-        self.results["heat_of_formation_kcal"] = r["heat_of_formation_kcal"]
-        self.results["fermi_energy"] = r["fermi_energy_ev"]
-        self.results["subsystems"] = r["subsystems"]
-        self.results["largest_subsystem_aos"] = r["largest_subsystem_aos"]
-        self.results["homo_lumo_gap"] = r["homo_lumo_gap_ev"]
-        if r["small_gap_warning"]:
-            warnings.warn(r["small_gap_warning"], RuntimeWarning, stacklevel=2)
 
-    def _calculate_molecular(self, state, properties):
-        charge, multiplicity, reference, method, field = state
-        numbers = self.atoms.get_atomic_numbers()
-        positions = self.atoms.get_positions()  # Å
-
-        # One SCF either way: the gradient path returns the SCF properties too, so asking for
-        # forces does not cost a second pass over the same geometry.
-        if "forces" in properties:
-            r = native.gradient(
-                numbers, positions, charge, multiplicity, reference, method, field
-            )
-            self.results["forces"] = -np.asarray(
-                r["gradient_ev_per_angstrom"], dtype=float
-            )
-        else:
-            r = native.single_point(
-                numbers, positions, charge, multiplicity, reference, method, field
-            )
-
-        energy_ev = r["energy_ev"]
-        self.results["energy"] = energy_ev
-        self.results["free_energy"] = energy_ev
-        self.results["charges"] = np.asarray(r["charges"], dtype=float)
-        self.results["dipole"] = np.asarray(r["dipole_debye"], dtype=float) * Debye
-        self.results["heat_of_formation_kcal"] = r.get("heat_of_formation_kcal")
-
-    def _calculate_periodic(self, state):
-        charge, multiplicity, reference, method, field = state
-        # A field is passed through, not refused. It has to be orthogonal to every lattice vector
-        # — normal to a slab, transverse to a chain — and the native side rejects a component
-        # along a periodic direction with a message naming it. Through 0.2.1 this refused any
-        # field under any cell, which threw the well-defined cases out with the ill-defined one.
-        atoms = self.atoms
+    @staticmethod
+    def _cell(atoms):
         cell = np.asarray(atoms.get_cell(), dtype=float)
         for axis in range(3):
             if not atoms.pbc[axis] and np.linalg.norm(cell[axis]) < 1e-8:
@@ -392,43 +360,138 @@ class AM1(Calculator):
                     "needs a vector: give it a length large enough to separate the images "
                     "(e.g. atoms.cell[2] = [0, 0, 30] for a slab)."
                 )
+        return cell
 
-        r = native.pbc_point(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            cell,
-            atoms.pbc,
-            kpts=self._kpts(),
+    def _divide_conquer_settings(self, atoms):
+        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
+        settings = dict(
+            numbers=atoms.get_atomic_numbers(),
+            positions=atoms.get_positions(),
             charge=charge,
             multiplicity=multiplicity,
-            unrestricted=(reference.strip().lower() in ("uhf", "u", "unrestricted")),
-            smearing_ev=self.parameters["smearing"],
-            realspace_cutoff=self.parameters["realspace_cutoff"],
-            exchange_cutoff=self.parameters["exchange_cutoff"],
+            reference=reference,
             method=method,
-            e_tol=self.parameters["e_tol"],
-            p_tol=self.parameters["p_tol"],
-            max_scf=self.parameters["max_scf"],
-            mixing=self.parameters["mixing"],
+            core_size=self.parameters["core_size"],
+            buffer_radius=self.parameters["buffer_radius"],
+            gap_warn_ev=self.parameters["gap_warn_ev"],
+            multipole_cutoff=self.parameters["multipole_cutoff"],
             electric_field=field,
+            e_tol=1.0e-8,
+            p_tol=1.0e-7,
         )
+        settings.update(self._given("e_tol", "p_tol", "max_scf", "mixing"))
+        if self.parameters["smearing"] is not None:
+            settings["smearing_ev"] = self.parameters["smearing"]
+        if atoms.pbc.any():
+            if any(n > 1 for n, periodic in zip(self._kpts(), atoms.pbc) if periodic):
+                raise ValueError("divide_conquer samples Γ only; use a larger cell, not kpts")
+            settings.update(
+                cell=self._cell(atoms),
+                pbc=atoms.pbc,
+                realspace_cutoff=self.parameters["realspace_cutoff"],
+                exchange_cutoff=self.parameters["exchange_cutoff"],
+            )
+        return settings
 
+    def check_state(self, atoms, tol=1e-15):
+        """Force a recompute when an ``atoms.info`` override changes even if geometry does not.
+
+        Parameters are handled by :meth:`set`, and geometry, cell and ``pbc`` by ASE's own
+        comparison. Only the ``atoms.info`` overrides are invisible to both.
+        """
+        system_changes = super().check_state(atoms, tol=tol)
+        if (
+            self._last_state is not None
+            and "charge" not in system_changes
+            and self._resolve_state(atoms) != self._last_state
+        ):
+            system_changes = system_changes + ["charge"]
+        return system_changes
+
+    # ------------------------------------------------------------------------------ calculate
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        state = self._resolve_state(self.atoms)
+        moments = self.atoms.get_initial_magnetic_moments()
+        if state[1] == 1 and np.any(np.abs(moments) > 1e-8):
+            self._warn_once(
+                "moments",
+                "the initial magnetic moments of this structure are not used: the calculation is "
+                "for a singlet. Set multiplicity, here or in atoms.info, for an open shell.",
+            )
+        total = float(np.sum(self.atoms.get_initial_charges()))
+        if abs(total - state[0]) > 0.01 and np.any(self.atoms.get_initial_charges()):
+            self._warn_once(
+                "initial charges",
+                f"the initial charges of this structure add up to {total:g} and are not used: the "
+                f"calculation is for a total charge of {state[0]:g}. Set charge, here or in "
+                "atoms.info.",
+            )
+        if self.parameters["divide_conquer"]:
+            self._calculate_divide_conquer(properties)
+        elif self.atoms.pbc.any():
+            self._calculate_periodic()
+        else:
+            self._calculate_molecular(properties)
+        self._last_state = state
+
+    def _stress(self, atoms, r):
+        """ASE's stress is per volume, the native one per volume, area or length."""
+        periodic = np.asarray(atoms.cell)[atoms.pbc]
+        measure = np.sqrt(np.linalg.det(periodic @ periodic.T))
+        native_stress = np.asarray(r["stress_voigt"], dtype=float)
+        self.results["stress_per_measure"] = native_stress
+        self.results["stress"] = native_stress * measure / abs(np.linalg.det(atoms.cell))
+
+    def _calculate_divide_conquer(self, properties):
+        gradient = "forces" in properties or "stress" in properties
+        r = native.divide_conquer(forces=gradient, **self._divide_conquer_settings(self.atoms))
+        self.results["energy"] = r["energy_ev"]
+        self.results["free_energy"] = r["free_energy_ev"]
+        if gradient:
+            self.results["forces"] = np.asarray(r["forces_ev_per_angstrom"], dtype=float)
+        if "stress_voigt" in r:
+            self._stress(self.atoms, r)
+        self.results["charges"] = np.asarray(r["charges"], dtype=float)
+        self.results["heat_of_formation_kcal"] = r["heat_of_formation_kcal"]
+        self.results["fermi_energy"] = r["fermi_energy_ev"]
+        self.results["subsystems"] = r["subsystems"]
+        self.results["largest_subsystem_aos"] = r["largest_subsystem_aos"]
+        self.results["homo_lumo_gap"] = r["homo_lumo_gap_ev"]
+        if r["small_gap_warning"]:
+            self._warn_once("gap", r["small_gap_warning"])
+        self._check_state_of(r)
+
+    def _calculate_molecular(self, properties):
+        # One SCF either way: the gradient path returns the SCF properties too, so asking for
+        # forces does not cost a second pass over the same geometry.
+        settings = self._molecular_settings(self.atoms)
+        if "forces" in properties:
+            r = native.gradient(**settings)
+            self.results["forces"] = -np.asarray(r["gradient_ev_per_angstrom"], dtype=float)
+        else:
+            r = native.single_point(**settings)
+        self._check_state_of(r)
+        self.results["energy"] = r["energy_ev"]
+        self.results["free_energy"] = r["energy_ev"]
+        self.results["charges"] = np.asarray(r["charges"], dtype=float)
+        self.results["dipole"] = np.asarray(r["dipole_debye"], dtype=float) * Debye
+        self.results["heat_of_formation_kcal"] = r["heat_of_formation_kcal"]
+
+    def _calculate_periodic(self):
+        r = native.pbc_point(**self._cell_settings(self.atoms))
         self.results["energy"] = r["energy_ev"]
         # E - TS is what the forces differentiate; with no smearing the two coincide.
         self.results["free_energy"] = r["free_energy_ev"]
         self.results["forces"] = np.asarray(r["forces_ev_per_angstrom"], dtype=float)
-        self.results["stress"] = np.asarray(r["stress_voigt"], dtype=float)
+        self._stress(self.atoms, r)
         self.results["charges"] = np.asarray(r["charges"], dtype=float)
         self.results["fermi_energy"] = r["fermi_energy_ev"]
         self.results["entropy"] = r["entropy_ev"]
         self.results["k_points"] = r["k_points"]
         self.results["iterations"] = r["iterations"]
         self.results["max_image_overlap"] = r["max_image_overlap"]
-        if r["charged_cell_warning"] and not self._warned_charged_cell:
-            # Once per calculator, not once per step: this fires from inside molecular dynamics,
-            # and a warning repeated every step is a warning nobody reads.
-            self._warned_charged_cell = True
-            warnings.warn(r["charged_cell_warning"], RuntimeWarning, stacklevel=2)
+        self._check_state_of(r)
 
     # ------------------------------------------------------------------------------ extras
     def get_stress(self, atoms=None):
@@ -439,7 +502,7 @@ class AM1(Calculator):
         variable-cell optimizer run happily on nothing.
         """
         if atoms is None:
-            atoms = self.atoms
+            atoms = self._bound_atoms if self._bound_atoms is not None else self.atoms
         if atoms is None or not atoms.pbc.any():
             raise PropertyNotImplementedError(
                 "stress is only defined for a periodic structure; set atoms.pbc and atoms.cell"
@@ -449,7 +512,7 @@ class AM1(Calculator):
     def get_dipole_moment(self, atoms=None):
         """Dipole moment in e·Å. Not defined under periodic boundary conditions."""
         if atoms is None:
-            atoms = self.atoms
+            atoms = self._bound_atoms if self._bound_atoms is not None else self.atoms
         if atoms is not None and atoms.pbc.any():
             raise PropertyNotImplementedError(
                 "the dipole of a periodic cell is not defined by the charge distribution "
@@ -458,77 +521,56 @@ class AM1(Calculator):
             )
         return self.get_property("dipole", atoms)
 
-    def get_hessian(self, atoms=None):
-        """Analytic (CPHF) Cartesian Hessian in **eV/Å²** (ASE convention).
-
-        Returns the ``3N × 3N`` matrix of second energy derivatives as a NumPy array; row/column
-        ``3*i + k`` is atom ``i``, axis ``k`` (0=x, 1=y, 2=z). Charge, multiplicity, reference
-        and method are resolved exactly as for the other properties (constructor value, or an
-        ``atoms.info`` override). Evaluate at a relaxed geometry for a physically meaningful
-        force-constant matrix.
-
-        For a periodic structure this returns the **k-point** force constants at ``q = 0``, in the
-        same ``3N × 3N`` Cartesian form, using ``kpts``.
-        """
-        atoms = self._require_atoms(atoms, "get_hessian")
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        if atoms.pbc.any():
-            h = self._cached(
-                "pbc_hessian",
-                atoms,
-                lambda: native.pbc_hessian(
-                    atoms.get_atomic_numbers(),
-                    atoms.get_positions(),
-                    np.asarray(atoms.get_cell(), dtype=float),
-                    atoms.pbc,
-                    kpts=self._kpts(),
-                    charge=charge,
-                    multiplicity=multiplicity,
-                    method=method,
-                    realspace_cutoff=self.parameters["realspace_cutoff"],
-                    exchange_cutoff=self.parameters["exchange_cutoff"],
-                    allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-                ),
-            )
-        else:
-            # Shares the solve with get_frequencies / get_ir_spectrum / get_dipole_derivatives.
-            h = self._vibrational(atoms)
-        return np.asarray(h["hessian_ev_per_angstrom2"], dtype=float)
-
     # ------------------------------------------------------------------------ parity surface
     #
-    # Everything below mirrors `am1_rs.native`, in ASE units. The redundancy is deliberate: the
-    # two surfaces are meant to expose the same features so that choosing one is a choice of unit
-    # convention and not a choice of capability.
+    # Everything below mirrors `am1_rs.native`, in ASE units, so that choosing one of the two is a
+    # choice of unit convention and not of capability.
     #
     # All of these are **explicit methods, never computed by `calculate()`**. A Hessian, a phonon
     # band or an infrared spectrum costs orders of magnitude more than an energy, and a property
     # that appeared merely because something touched `atoms.calc.results` would be a trap.
-    #
-    # They memoize into `self._extra_cache`, keyed on the geometry, the resolved state and their
-    # own arguments — *not* into `self.results`. Through 0.2.1 they did use `self.results` and the
-    # invalidation did not work: `results` is cleared by `Calculator.get_property`, which these
-    # methods never go through, so moving the atoms and asking again returned the old geometry's
-    # answer. See `_cached`.
 
     def _require_atoms(self, atoms, who):
+        """The structure to work on: the one given, else the one this calculator is attached to."""
         if atoms is None:
-            # `self.atoms` is only populated once ASE has run a property through `calculate`, and
-            # `_bound_atoms` only once the calculator has been attached to an `Atoms`.
-            atoms = self.atoms if self.atoms is not None else self._bound_atoms
+            # `self.atoms` is a copy made at the last energy, which the attached structure may
+            # have moved away from since.
+            atoms = self._bound_atoms if self._bound_atoms is not None else self.atoms
         if atoms is None:
             raise ValueError(
                 f"{who} requires an Atoms object: pass one explicitly, e.g. "
-                f"calc.{who}(atoms=atoms), or evaluate a property first "
-                "(atoms.get_potential_energy()) so the calculator learns its system."
+                f"calc.{who}(atoms=atoms), or attach the calculator with atoms.calc = calc."
             )
         return atoms
 
+    def _full_scf_only(self, who):
+        if self.parameters["divide_conquer"]:
+            raise PropertyNotImplementedError(
+                f"{who} needs the full SCF; there is no divide-and-conquer version of it. Use a "
+                "calculator without divide_conquer."
+            )
+
     def _molecular_only(self, atoms, who):
+        self._full_scf_only(who)
         if atoms.pbc.any():
             raise PropertyNotImplementedError(
                 f"{who} is implemented for molecular systems; clear atoms.pbc, or use the "
                 "periodic equivalents (get_phonons, get_born_charges, get_dielectric_tensor)."
+            )
+
+    def _periodic_only(self, atoms, who, instead, axes=1):
+        self._full_scf_only(who)
+        if np.count_nonzero(atoms.pbc) < axes:
+            raise PropertyNotImplementedError(f"{who} {instead}")
+
+    @staticmethod
+    def _standard_masses(atoms, who):
+        """Frequencies are for the natural isotope mixture, whose masses the crate has."""
+        masses = atoms.get_masses()
+        if not np.allclose(masses, atomic_masses[atoms.numbers], rtol=0.0, atol=1e-2):
+            raise NotImplementedError(
+                f"{who} uses the standard atomic masses, and this structure has others. "
+                "get_hessian() does not depend on them and can be weighted with any."
             )
 
     @staticmethod
@@ -545,90 +587,74 @@ class AM1(Calculator):
             tuple(bool(p) for p in atoms.pbc),
         )
 
-    def _cached(self, key, atoms, build):
-        """Run `build` once per (geometry, state, arguments) and memoize it under `key`.
+    def _cached(self, name, atoms, function, settings, **arguments):
+        """Run a native calculation once per geometry, settings and arguments.
 
-        # Why this does not live in `self.results`
-
-        It used to, and it was **stale**. `self.results` is cleared by `Calculator.get_property`,
-        which calls `check_state` and then `reset()` — but the lazy methods below never go through
-        `get_property`. So a caller who moved the atoms and asked for a frequency again, without an
-        energy call in between to trigger that machinery, got the *previous geometry's* answer:
-
-            f1 = atoms.calc.get_frequencies(atoms)
-            atoms.positions += 0.5
-            f2 = atoms.calc.get_frequencies(atoms)   # was f1
-
-        Nothing announced it, and the docs claimed the opposite. `tests/test_lazy_cache.py`
-        asserts the whole family against it now.
-
-        The fix is to key on the geometry and the resolved state directly rather than to rely on
-        being cleared by something else. `_geometry_key` covers species, positions, cell and pbc;
-        `_resolve_state` covers charge, multiplicity, reference, method and the field, including
-        the `atoms.info` overrides ASE's own comparison cannot see.
+        Not kept in ``self.results``: that is cleared by ``Calculator.get_property``, which these
+        methods never go through, so moving the atoms and asking again would return the answer for
+        the old geometry. The caller gets a copy, which is theirs to change.
         """
-        full = (key, self._geometry_key(atoms), self._resolve_state(atoms))
-        hit = self._extra_cache.get(key)
-        if hit is not None and hit[0] == full:
-            return hit[1]
-        value = build()
-        self._extra_cache[key] = (full, value)
-        return value
+        kept = {k: v for k, v in settings.items() if k not in ("numbers", "positions", "cell")}
+        geometry = self._geometry_key(atoms)
+        if self._extra_cache.get("geometry") != geometry:
+            self._extra_cache = {"geometry": geometry}
+        key = (name, repr(sorted(_plain(kept | arguments).items())))
+        if key not in self._extra_cache:
+            r = self._extra_cache[key] = function(**settings, **arguments)
+            if isinstance(r, dict):
+                self._check_state_of(r)
+        return copy.deepcopy(self._extra_cache[key])
+
+    def _response(self, name, atoms, function, **arguments):
+        """A periodic response with all the settings of this calculator."""
+        settings = self._cell_settings(atoms)
+        settings.update(self._given("allow_fractional_occupations"))
+        if function is not native.dfpt:  # which has its own, the `cpscf_` ones
+            settings.update(self._given("cphf_max_iter", "cphf_tol"))
+        return self._cached(name, atoms, function, settings, **arguments)
 
     def reset(self):
         """Drop the lazy cache along with `results`, so `Calculator.reset()` means what it says."""
         super().reset()
         self._extra_cache = {}
 
-    @staticmethod
-    def _arg_key(name, *args):
-        """A cache key that includes the arguments, for methods whose result depends on them.
-
-        `get_phonons(supercell=(2,1,1))` and `get_phonons(supercell=(4,1,1))` are different
-        calculations at the same geometry, so caching them under one key would hand back the
-        first answer for the second question. These four methods were left uncached entirely for
-        that reason, which meant re-running a CPHF or a DFPT solve on every call instead.
-
-        `repr` on an ndarray is not stable enough to key on (it elides large arrays), so
-        array-like arguments are converted to nested lists first.
-        """
-        parts = []
-        for a in args:
-            if a is None or isinstance(a, (str, bool, int, float)):
-                parts.append(repr(a))
-            else:
-                parts.append(repr(np.asarray(a).tolist()))
-        return f"{name}:" + "|".join(parts)
-
     # ------------------------------------------------------------------- one solve, many answers
     def _vibrational(self, atoms, want_response=False, want_density=False):
         """The Hessian, the normal modes, the atomic polar tensor and the intensities, together.
 
-        All four are contractions of one CPHF solve, and asking for them separately ran that solve
-        once per question — up to five times for a caller that wanted the spectrum, the Hessian and
-        the orbital response. See :func:`am1_rs.native.vibrations`.
-
-        The two large sections are keyed separately rather than always fetched, because `u_ov` and
-        the response densities are `O(ndof · n_ov)` and `O(ndof · nao²)`.
+        All four are contractions of one CPHF solve. See :func:`am1_rs.native.vibrations`. The two
+        large sections are fetched when asked for, because `u_ov` and the response densities are
+        `O(ndof · n_ov)` and `O(ndof · nao²)`.
         """
-        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
+        settings = self._molecular_settings(atoms)
+        settings.update(self._given("cphf_max_iter", "cphf_tol"))
         return self._cached(
-            self._arg_key("vibrational", want_response, want_density),
+            "vibrational",
             atoms,
-            lambda: native.vibrations(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                charge,
-                multiplicity,
-                reference,
-                method,
-                field,
-                orbital_response=want_response,
-                response_density=want_density,
-                cphf_max_iter=self.parameters["cphf_max_iter"],
-                cphf_tol=self.parameters["cphf_tol"],
-            ),
+            native.vibrations,
+            settings,
+            orbital_response=want_response,
+            response_density=want_density,
         )
+
+    def get_hessian(self, atoms=None):
+        """Analytic (CPHF) Cartesian Hessian in **eV/Å²** (ASE convention).
+
+        Returns the ``3N × 3N`` matrix of second energy derivatives as a NumPy array; row/column
+        ``3*i + k`` is atom ``i``, axis ``k`` (0=x, 1=y, 2=z). Evaluate at a relaxed geometry for a
+        physically meaningful force-constant matrix.
+
+        For a periodic structure this returns the **k-point** force constants at ``q = 0``, in the
+        same ``3N × 3N`` Cartesian form, using ``kpts``.
+        """
+        atoms = self._require_atoms(atoms, "get_hessian")
+        self._full_scf_only("get_hessian")
+        if atoms.pbc.any():
+            h = self._response("pbc_hessian", atoms, native.pbc_hessian)
+        else:
+            # Shares the solve with get_frequencies / get_ir_spectrum / get_dipole_derivatives.
+            h = self._vibrational(atoms)
+        return np.asarray(h["hessian_ev_per_angstrom2"], dtype=float)
 
     def get_frequencies(self, atoms=None):
         """Harmonic vibrational frequencies in cm⁻¹, from the analytic (CPHF) Hessian.
@@ -637,17 +663,19 @@ class AM1(Calculator):
         """
         atoms = self._require_atoms(atoms, "get_frequencies")
         self._molecular_only(atoms, "get_frequencies")
+        self._standard_masses(atoms, "get_frequencies")
         return np.asarray(self._vibrational(atoms)["frequencies_cm"], dtype=float)
 
     def get_ir_spectrum(self, atoms=None):
         """Infrared spectrum: frequencies (cm⁻¹), intensities (km/mol) and the raw tensor.
 
         **This runs an analytic Hessian**, so it costs orders of magnitude more than an energy.
-        Returns the whole dict from :func:`am1_rs.native.ir_spectrum`, with
+        Returns the dict of :func:`am1_rs.native.vibrations`, with
         ``dipole_derivatives`` the ``3 × 3N`` atomic polar tensor in units of ``e``.
         """
         atoms = self._require_atoms(atoms, "get_ir_spectrum")
         self._molecular_only(atoms, "get_ir_spectrum")
+        self._standard_masses(atoms, "get_ir_spectrum")
         return self._vibrational(atoms)
 
     def get_dipole_derivatives(self, atoms=None):
@@ -669,20 +697,7 @@ class AM1(Calculator):
         """
         atoms = self._require_atoms(atoms, "get_orbitals")
         self._molecular_only(atoms, "get_orbitals")
-        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
-        return self._cached(
-            "orbitals",
-            atoms,
-            lambda: native.orbitals(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                charge,
-                multiplicity,
-                reference,
-                method,
-                field,
-            ),
-        )
+        return self._cached("orbitals", atoms, native.orbitals, self._molecular_settings(atoms))
 
     def get_orbital_response(self, atoms=None, response_density=False):
         """First-order orbital response ``U^j_{ai}`` from the CPHF equations.
@@ -694,25 +709,15 @@ class AM1(Calculator):
         self._molecular_only(atoms, "get_orbital_response")
         return self._vibrational(atoms, want_response=True, want_density=response_density)
 
-    def write_molden(self, path, atoms=None):
+    def write_molden(self, path, atoms=None, **options):
         """Write the wavefunction to `path` in Molden format.
 
-        See :func:`am1_rs.native.molden` for the caveat that travels with the file: NDDO assumes
-        an orthonormal AO basis, so the coefficients are in an implicitly orthogonalized basis
-        while the Slater functions listed are the raw ones.
+        ``options`` are those of :func:`am1_rs.native.molden`: ``basis``, ``primitives`` and
+        ``deorthogonalize``.
         """
         atoms = self._require_atoms(atoms, "write_molden")
         self._molecular_only(atoms, "write_molden")
-        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
-        text = native.molden(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            charge,
-            multiplicity,
-            reference,
-            method,
-            field,
-        )
+        text = native.molden(**self._molecular_settings(atoms), **options)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
         return path
@@ -720,101 +725,100 @@ class AM1(Calculator):
     def get_am1_bcc_charges(self, atoms=None):
         """AM1-BCC partial charges for AMBER, in ``e``.
 
-        Fixed to the AM1 parameterization by the increments themselves — they were fitted to AM1
+        Returns the dict of :func:`am1_rs.native.am1_bcc`. Fixed to the AM1 parameterization by the increments themselves — they were fitted to AM1
         Mulliken charges, so applying them to an RM1 density would not be AM1-BCC. **Check the
         returned warnings**: a non-empty list means some bond kept its raw Mulliken charge, which
         is a difference of tenths of an electron rather than a rounding.
         """
         atoms = self._require_atoms(atoms, "get_am1_bcc_charges")
         self._molecular_only(atoms, "get_am1_bcc_charges")
-        charge, multiplicity, _, _, _ = self._resolve_state(atoms)
-        r = self._cached(
-            "am1_bcc",
-            atoms,
-            lambda: native.am1_bcc(
-                atoms.get_atomic_numbers(), atoms.get_positions(), charge, multiplicity
-            ),
-        )
-        return r
+        settings = self._molecular_settings(atoms)
+        if settings.pop("method").strip().lower() != "am1":
+            raise ValueError("AM1-BCC charges are defined for method='am1' only")
+        if settings.pop("electric_field") is not None:
+            raise ValueError("AM1-BCC charges are those of the free molecule, without a field")
+        settings.pop("reference")
+        return self._cached("am1_bcc", atoms, native.am1_bcc, settings)
 
-    def optimize(self, atoms=None, apply=True, relax_cell=False, pressure=0.0):
+    def optimize(
+        self, atoms=None, apply=True, relax_cell=False, pressure=0.0, max_iter=200, gtol=1.0e-3
+    ):
         """L-BFGS geometry optimization on the analytic gradient.
 
         Returns the optimized positions in Å. With ``apply`` (the default) the positions are
         written back into `atoms`, which is what ASE users expect from an in-place relaxation;
         pass ``apply=False`` to leave the structure alone.
 
-        **Periodic structures relax too, since 0.2.3.** When ``atoms.pbc`` has any true entry this
-        drives on the k-point forces, and with ``relax_cell`` on the analytic stress as well, at
-        an optional target ``pressure`` (eV per Bohr^d). The relaxed cell is written back into
-        ``atoms`` along with the positions — with ``relax_cell`` the positions alone do not
-        describe the structure, so returning only those would be a trap.
+        When ``atoms.pbc`` has any true entry this drives on the k-point forces, and with
+        ``relax_cell`` on the analytic stress as well, at an optional target ``pressure`` (eV per
+        Bohr^d). The relaxed cell is written back into ``atoms`` along with the positions — with
+        ``relax_cell`` the positions alone do not describe the structure.
 
         A strain component is a variable only when both of its axes are periodic, so a slab's
         vacuum direction and a chain's two transverse directions stay put by construction.
 
+        It stops when the largest gradient component is below ``gtol`` (eV/Bohr), or after
+        ``max_iter`` steps with a ``RuntimeWarning``, at the last geometry.
+
         ASE has its own optimizers and filters, and for anything beyond a plain relaxation they
-        are the better choice — this is here so the ASE surface exposes what the native one does.
+        are the better choice. **Constraints** need them: a structure that has any is refused.
         """
         atoms = self._require_atoms(atoms, "optimize")
-        charge, multiplicity, reference, method, field = self._resolve_state(atoms)
-        if atoms.pbc.any():
-            if field is not None:
-                raise ValueError(
-                    "a periodic relaxation with an external field is not implemented: the field "
-                    "must be orthogonal to every lattice vector, which the optimizer would have "
-                    "to keep true as the cell deforms"
-                )
-            r = native.pbc_optimize(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                atoms.get_cell()[:],
-                atoms.pbc,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                unrestricted=(reference == "uhf"),
-                method=method,
-                smearing_ev=self.parameters["smearing"] or 0.0,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                relax_cell=bool(relax_cell),
-                pressure=float(pressure),
+        if atoms.constraints:
+            raise ValueError(
+                "optimize() moves every atom and this structure has constraints; use one of ASE's "
+                "optimizers, or a copy without them"
             )
-            positions = np.asarray(r["positions_angstrom"], dtype=float)
-            if apply:
-                atoms.set_cell(np.asarray(r["cell_angstrom"], dtype=float))
-                atoms.set_positions(positions)
-                self.reset()
-            return positions
-
-        if relax_cell:
-            raise ValueError("relax_cell needs a periodic cell; this structure has none")
-        r = native.optimize(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            charge,
-            multiplicity,
-            reference,
-            method,
-            field,
-        )
+        periodic = bool(atoms.pbc.any())
+        if not periodic and (relax_cell or pressure):
+            raise ValueError("relax_cell and pressure need a periodic cell; this structure has none")
+        if self.parameters["divide_conquer"]:
+            if relax_cell or pressure:
+                raise ValueError("divide_conquer relaxes the atoms only, not the cell")
+            r = native.divide_conquer(
+                forces=False,
+                optimize=True,
+                opt_max_iter=max_iter,
+                opt_gtol=gtol,
+                **self._divide_conquer_settings(atoms),
+            )
+            converged, how = r["opt_converged"], r["opt_termination"]
+        else:
+            if periodic:
+                r = native.pbc_optimize(
+                    relax_cell=bool(relax_cell),
+                    pressure=pressure,
+                    max_iter=max_iter,
+                    gtol=gtol,
+                    **self._cell_settings(atoms),
+                )
+            else:
+                r = native.optimize(
+                    max_iter=max_iter, gtol=gtol, **self._molecular_settings(atoms)
+                )
+            converged, how = r["converged"], r["termination"]
+        self._check_state_of(r)
+        if not converged:
+            warnings.warn(f"the optimization did not converge: {how}", RuntimeWarning, stacklevel=2)
         positions = np.asarray(r["positions_angstrom"], dtype=float)
         if apply:
+            if "cell_angstrom" in r:
+                atoms.set_cell(np.asarray(r["cell_angstrom"], dtype=float))
             atoms.set_positions(positions)
-            # `reset()`, not `results.clear()`: the latter left `self.atoms` holding the
-            # pre-optimization geometry and left the lazy cache untouched.
+            # `reset()`, not `results.clear()`, which would leave `self.atoms` holding the
+            # geometry before the optimization.
             self.reset()
         return positions
 
     # ---------------------------------------------------------------------- periodic response
 
-    def get_phonons(self, atoms=None, supercell=(2, 2, 2), q_points=None, eigenvectors=False):
+    def get_phonons(self, atoms=None, supercell=None, q_points=None, eigenvectors=False):
         """Phonon frequencies (cm⁻¹) from supercell force constants.
 
         ``supercell`` is the convergence knob and controls two things at once: how far ``Φ(T)``
         is resolved, and — since Γ on an ``n``-fold supercell is the primitive cell at ``n``
-        k-points — the k-sampling underneath. Cost grows as the supercell's atom count cubed.
+        k-points — the k-sampling underneath, in place of ``kpts``. The default is 2 along each
+        periodic axis. Cost grows as the supercell's atom count cubed.
 
         ``eigenvectors=True`` adds the mode vectors, as **complex ndarrays** of shape
         ``(n_q, 3N, 3N)`` — this layer joins the real and imaginary halves that
@@ -837,32 +841,24 @@ class AM1(Calculator):
         array and most callers want only the frequencies.
         """
         atoms = self._require_atoms(atoms, "get_phonons")
-        if not atoms.pbc.any():
-            raise PropertyNotImplementedError(
-                "phonons need a periodic cell; use get_frequencies() for a molecule"
-            )
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        return self._cached(
-            self._arg_key("phonons", supercell, q_points, bool(eigenvectors)),
-            atoms,
-            lambda: _join_complex(
-                native.phonons(
-                    atoms.get_atomic_numbers(),
-                    atoms.get_positions(),
-                    np.asarray(atoms.get_cell(), dtype=float),
-                    atoms.pbc,
-                    supercell=supercell,
-                    q_points=q_points,
-                    charge=charge,
-                    multiplicity=multiplicity,
-                    method=method,
-                    realspace_cutoff=self.parameters["realspace_cutoff"],
-                    exchange_cutoff=self.parameters["exchange_cutoff"],
-                    eigenvectors=bool(eigenvectors),
-                ),
-                ("polarization", "displacements"),
-            ),
+        self._periodic_only(
+            atoms, "get_phonons", "needs a periodic cell; use get_frequencies() for a molecule"
         )
+        self._standard_masses(atoms, "get_phonons")
+        settings = self._cell_settings(atoms) | self._given("cphf_max_iter", "cphf_tol")
+        # Γ of the supercell is what samples the zone here, and its SCF does not mix.
+        del settings["kpts"]
+        settings.pop("mixing", None)
+        r = self._cached(
+            "phonons",
+            atoms,
+            native.phonons,
+            settings,
+            supercell=supercell,
+            q_points=q_points,
+            eigenvectors=bool(eigenvectors),
+        )
+        return _join_complex(r, ("polarization", "displacements"))
 
     def get_dfpt_frequencies(
         self,
@@ -884,32 +880,17 @@ class AM1(Calculator):
         route :meth:`get_phonons`. Use one or the other, not both.
         """
         atoms = self._require_atoms(atoms, "get_dfpt_frequencies")
-        if not atoms.pbc.any():
-            raise PropertyNotImplementedError("DFPT needs a periodic cell")
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        return self._cached(
-            self._arg_key(
-                "dfpt", q_points, long_range, cpscf_tol, cpscf_max_iter, cpscf_mixing
-            ),
+        self._periodic_only(atoms, "get_dfpt_frequencies", "needs a periodic cell")
+        self._standard_masses(atoms, "get_dfpt_frequencies")
+        return self._response(
+            "dfpt",
             atoms,
-            lambda: native.dfpt(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                q_points,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                long_range=long_range,
-                cpscf_tol=cpscf_tol,
-                cpscf_max_iter=cpscf_max_iter,
-                cpscf_mixing=cpscf_mixing,
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
+            native.dfpt,
+            q_points=q_points,
+            long_range=long_range,
+            cpscf_tol=cpscf_tol,
+            cpscf_max_iter=cpscf_max_iter,
+            cpscf_mixing=cpscf_mixing,
         )
 
     def get_lo_to_frequencies(
@@ -935,62 +916,33 @@ class AM1(Calculator):
         already carries the long-range channel.
         """
         atoms = self._require_atoms(atoms, "get_lo_to_frequencies")
-        if not atoms.pbc.all():
-            raise PropertyNotImplementedError(
-                "LO-TO splitting is three-dimensional: it needs a cell periodic along all three "
-                "axes, because the non-analytic term divides by the cell volume"
-            )
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        return self._cached(
-            self._arg_key(
-                "lo_to", direction, q_points, supercell, enforce_acoustic_sum_rule
-            ),
+        self._periodic_only(
             atoms,
-            lambda: native.lo_to_frequencies(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                supercell=supercell,
-                direction=direction,
-                q_points=q_points,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                enforce_acoustic_sum_rule=enforce_acoustic_sum_rule,
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
+            "get_lo_to_frequencies",
+            "is three-dimensional: it needs a cell periodic along all three axes, because the "
+            "non-analytic term divides by the cell volume",
+            axes=3,
+        )
+        self._standard_masses(atoms, "get_lo_to_frequencies")
+        return self._response(
+            "lo_to",
+            atoms,
+            native.lo_to_frequencies,
+            supercell=supercell,
+            direction=direction,
+            q_points=q_points,
+            enforce_acoustic_sum_rule=enforce_acoustic_sum_rule,
         )
 
     def get_born_charges(self, atoms=None):
         """Born effective charges ``Z*_{a,αβ}`` as an ``(nat, 3, 3)`` array, in ``e``."""
         atoms = self._require_atoms(atoms, "get_born_charges")
-        if not atoms.pbc.any():
-            raise PropertyNotImplementedError(
-                "Born charges need a periodic cell; the molecular equivalent is "
-                "get_dipole_derivatives()"
-            )
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        r = self._cached(
-            "born_charges",
+        self._periodic_only(
             atoms,
-            lambda: native.born_charges(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
+            "get_born_charges",
+            "needs a periodic cell; the molecular equivalent is get_dipole_derivatives()",
         )
+        r = self._response("born_charges", atoms, native.born_charges)
         return np.asarray(r["born_charges"], dtype=float)
 
     def get_dielectric_tensor(self, atoms=None):
@@ -998,37 +950,21 @@ class AM1(Calculator):
 
         **Three-dimensional cells only**: ``ε_∞ = 1 + 4πα/Ω`` needs ``Ω`` to be a volume, and a
         chain or a slab is refused rather than divided by a length. The clamped-ion
-        polarizability is in the same dict under ``polarizability_bohr3``.
+        polarizability is :meth:`get_polarizability`.
 
         For a slab or a chain, :meth:`get_dielectric_tensor_with_extent` does the conversion once
         you say how thick the material is.
         """
         atoms = self._require_atoms(atoms, "get_dielectric_tensor")
-        if not atoms.pbc.all():
-            raise PropertyNotImplementedError(
-                "the electronic dielectric tensor is three-dimensional; a chain or a slab needs "
-                "a thickness, which the cell does not fix -- pass one to "
-                "get_dielectric_tensor_with_extent(), or use get_polarizability() / "
-                "get_dielectric_function(), which need no such choice"
-            )
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        r = self._cached(
-            "dielectric",
+        self._periodic_only(
             atoms,
-            lambda: native.dielectric(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
+            "get_dielectric_tensor",
+            "is three-dimensional; a chain or a slab needs a thickness, which the cell does not "
+            "fix -- pass one to get_dielectric_tensor_with_extent(), or use get_polarizability() "
+            "/ get_dielectric_function(), which need no such choice",
+            axes=3,
         )
+        r = self._response("dielectric", atoms, native.dielectric)
         return np.asarray(r["epsilon_infinity"], dtype=float)
 
     def get_dielectric_tensor_with_extent(
@@ -1059,37 +995,23 @@ class AM1(Calculator):
         induced charges already inside it.
         """
         atoms = self._require_atoms(atoms, "get_dielectric_tensor_with_extent")
-        n_periodic = int(np.count_nonzero(atoms.pbc))
-        if n_periodic == 3:
+        self._periodic_only(
+            atoms, "get_dielectric_tensor_with_extent", "needs a cell with a periodic direction"
+        )
+        if atoms.pbc.all():
             raise ValueError(
                 "this cell is periodic in three dimensions, where the volume is the cell's own "
                 "and nothing has to be assigned -- use get_dielectric_tensor()"
             )
-        if n_periodic == 0:
-            raise ValueError("this cell has no periodic direction; use get_polarizability()")
         # Angstrom in, Bohr out: a thickness is a length and a cross-section is an area, so they
         # convert with different powers. Getting that wrong is a silent factor of ~0.28.
-        per_bohr = 1.0 / self._BOHR
-        d = None if slab_thickness is None else float(slab_thickness) * per_bohr
-        s = None if wire_cross_section is None else float(wire_cross_section) * per_bohr**2
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        r = self._cached(
-            f"dielectric_extent:{d!r}:{s!r}",
+        r = self._response(
+            "dielectric_extent",
             atoms,
-            lambda: native.dielectric_with_extent(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                slab_thickness=d,
-                wire_cross_section=s,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
+            native.dielectric_with_extent,
+            slab_thickness=None if slab_thickness is None else slab_thickness / self._BOHR,
+            wire_cross_section=(
+                None if wire_cross_section is None else wire_cross_section / self._BOHR**2
             ),
         )
         if full:
@@ -1107,25 +1029,10 @@ class AM1(Calculator):
         dimensionless in 3D, a **length** for a slab, an **area** for a chain.
         """
         atoms = self._require_atoms(atoms, "get_polarizability")
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        r = self._cached(
-            "polarizability",
-            atoms,
-            lambda: native.polarizability(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
-        )
+        self._periodic_only(atoms, "get_polarizability", "needs a periodic cell")
+        r = self._response("polarizability", atoms, native.polarizability)
         return np.asarray(r["polarizability_bohr3"], dtype=float)
+
     def get_dielectric_function(self, q, atoms=None, chain_radius=None):
         """Macroscopic longitudinal dielectric function ``eps(q)`` along ``q``.
 
@@ -1141,35 +1048,25 @@ class AM1(Calculator):
         Coulomb kernel is a logarithm and has no value without a reference length.
         """
         atoms = self._require_atoms(atoms, "get_dielectric_function")
-        if not atoms.pbc.any():
-            raise PropertyNotImplementedError(
-                "a molecule has no dielectric function; use the polarizability"
-            )
-        charge, multiplicity, _, method, _ = self._resolve_state(atoms)
-        c = native.constants()
-        # A wavevector is an inverse length, so it converts the other way from a position.
-        q_bohr = (np.asarray(q, dtype=float).reshape(-1) * c["bohr_to_angstrom"]).tolist()
-        radius = None if chain_radius is None else float(chain_radius) / c["bohr_to_angstrom"]
-        key = f"dielectric_function:{q_bohr!r}:{radius!r}"
-        return self._cached(
-            key,
-            atoms,
-            lambda: native.dielectric_function(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                q_bohr,
-                chain_radius=radius,
-                kpts=self._kpts(),
-                charge=charge,
-                multiplicity=multiplicity,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-                allow_fractional_occupations=self.parameters["allow_fractional_occupations"],
-            ),
+        self._periodic_only(
+            atoms, "get_dielectric_function", "needs a periodic cell; a molecule has none"
         )
+        # A wavevector is an inverse length, so it converts the other way from a position.
+        return self._response(
+            "dielectric_function",
+            atoms,
+            native.dielectric_function,
+            q=np.asarray(q, dtype=float) * self._BOHR,
+            chain_radius=None if chain_radius is None else chain_radius / self._BOHR,
+        )
+
+    def _closed_shell_cell(self, atoms, who):
+        """The settings of the Berry-phase functions, which have no spin."""
+        settings = self._cell_settings(atoms)
+        if settings.pop("multiplicity") != 1 or settings.pop("unrestricted"):
+            raise ValueError(f"{who} is for closed shells: multiplicity 1, not reference='uhf'")
+        return settings
+
     def get_polarization(self, atoms=None, strings: int = 8):
         """Berry-phase polarization as a 3-vector, ``e/Bohr²``.
 
@@ -1181,31 +1078,19 @@ class AM1(Calculator):
         rather than subtracting these numbers directly.
 
         The full dictionary -- electronic and ionic halves, the phases in turns, the quantum -- is
-        available from ``am1_rs.native.polarization``.
+        available from ``am1_rs.native.polarization``, and ``am1_rs.native.polarization_difference``
+        takes the difference of two of them on one branch.
         """
         atoms = self._require_atoms(atoms, "get_polarization")
-        if not atoms.pbc.all():
-            raise PropertyNotImplementedError(
-                "the Berry-phase polarization is three-dimensional; a chain or a slab is "
-                "polarized along its periodic directions only, which this does not separate out"
-            )
-        charge, _, _, method, _ = self._resolve_state(atoms)
-        r = self._cached(
-            f"polarization:{strings}",
+        self._periodic_only(
             atoms,
-            lambda: native.polarization(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                kpts=self._kpts(),
-                strings=strings,
-                charge=charge,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-            ),
+            "get_polarization",
+            "is three-dimensional; a chain or a slab is polarized along its periodic directions "
+            "only, which this does not separate out",
+            axes=3,
         )
+        settings = self._closed_shell_cell(atoms, "get_polarization")
+        r = self._cached("polarization", atoms, native.polarization, settings, strings=strings)
         return np.asarray(r["polarization"], dtype=float)
 
     def get_finite_field(self, field, atoms=None):
@@ -1223,34 +1108,16 @@ class AM1(Calculator):
         ``energy_ev``, and the polarization it converged to.
         """
         atoms = self._require_atoms(atoms, "get_finite_field")
-        if not atoms.pbc.all():
-            raise PropertyNotImplementedError(
-                "the Berry-phase finite field is three-dimensional; for a field along a "
-                "non-periodic direction use AM1(field=...), which needs none of this"
-            )
-        charge, _, _, method, _ = self._resolve_state(atoms)
-        f = np.asarray(field, dtype=float).reshape(-1)
-        if f.size != 3:
-            raise ValueError(f"field must have three components, got {f.size}")
-        # V/Å to Hartree per e·Bohr, through the crate's own constants rather than a second copy.
-        c = native.constants()
-        au = f * c["bohr_to_angstrom"] / c["hartree_to_ev"]
-        key = f"finite_field:{au[0]!r}:{au[1]!r}:{au[2]!r}"
-        return self._cached(
-            key,
+        self._periodic_only(
             atoms,
-            lambda: native.finite_field(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                np.asarray(atoms.get_cell(), dtype=float),
-                atoms.pbc,
-                au.tolist(),
-                kpts=self._kpts(),
-                charge=charge,
-                method=method,
-                realspace_cutoff=self.parameters["realspace_cutoff"],
-                exchange_cutoff=self.parameters["exchange_cutoff"],
-            ),
+            "get_finite_field",
+            "is three-dimensional; for a field along a non-periodic direction use "
+            "AM1(field=...), which needs none of this",
+            axes=3,
+        )
+        settings = self._closed_shell_cell(atoms, "get_finite_field")
+        return self._cached(
+            "finite_field", atoms, native.finite_field, settings, field=self._au(field)
         )
 
 

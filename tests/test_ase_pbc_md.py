@@ -462,7 +462,9 @@ def test_stress_matches_a_strain_finite_difference_through_ase():
     row-vs-column convention of ``atoms.cell`` live, and those are exactly the things a barostat
     would silently misuse.
     """
-    calc_kwargs = {**CALC_3D, **TIGHT}
+    # The stress is the derivative at the cutoff in force. Above half the cell (5.67 Bohr here)
+    # the cutoff would follow the strain, and the two energies would not be at the same one.
+    calc_kwargs = {**CALC_3D, **TIGHT, "exchange_cutoff": 5.5}
     atoms = crystal_3d()
     atoms.calc = AM1(**calc_kwargs)
     stress = atoms.get_stress(voigt=False)
@@ -729,7 +731,7 @@ def test_a_field_transverse_to_a_chain_is_allowed_and_along_it_is_not():
         along.get_potential_energy()
     message = str(excinfo.value)
     print(f"    along the chain: {message.splitlines()[0][:110]}")
-    assert "along a periodic direction" in message, message
+    assert "periodic direction" in message, message
 
 def _h2_crystal(a: float = 5.0) -> Atoms:
     """Two hydrogens in a cubic cell: s orbitals only, so the Berry phase and the CPHF response

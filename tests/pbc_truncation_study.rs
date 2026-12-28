@@ -26,9 +26,10 @@
 
 use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
+use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water_atoms() -> Vec<Atom> {
     [
@@ -74,35 +75,44 @@ fn pair_of_cells(a: f64) -> (Molecule, Molecule) {
     (primitive, supercell)
 }
 
+/// A supercell at Γ samples the zone where the primitive cell on the matching k-mesh does, so the
+/// two energies are the same number computed twice. The primitive cell **at Γ** is a coarser
+/// sampling, and its difference from them is the sampling error, which falls exponentially with
+/// the cell: that is what the first column shows, and it used to be taken for a truncation error.
 #[test]
-fn supercell_agreement_is_excellent_above_twelve_bohr_and_degrades_below() {
-    // The exchange taper zone runs from 0.8*rc to rc. Once a cell is tight enough that real
-    // inter-molecular pairs land inside that window, the primitive and supercell weight them
-    // slightly differently and the agreement degrades sharply. This measures where that
-    // happens, which is what sets the working range of the Γ-only path.
+fn a_supercell_is_its_primitive_cell_on_the_matching_mesh() {
     let params = Am1Parameters::standard().unwrap();
-    eprintln!("        a    exch      primitive      supercell/2     difference");
-    let mut results = Vec::new();
-    for a in [9.0_f64, 10.0, 12.0, 16.0, 24.0] {
+    eprintln!("        a      supercell/2 - primitive at Γ     - primitive on 2 x 1 x 1");
+    let mut sampling = Vec::new();
+    for a in [9.0_f64, 10.0, 12.0, 16.0] {
         let (primitive, supercell) = pair_of_cells(a);
-        let opts = options(4.0 * a, Some(8.0));
-        let p = run_am1(&primitive, &params, &opts).unwrap().total_ev;
-        let s = run_am1(&supercell, &params, &opts).unwrap().total_ev / 2.0;
-        eprintln!("    {a:6.1}    8.00   {p:14.6}   {s:14.6}   {:+.3e}", s - p);
-        results.push((a, (s - p).abs()));
+        let exchange = Some(0.5 * a);
+        let opts = options(72.0, exchange);
+        let gamma = run_am1(&primitive, &params, &opts).unwrap().total_ev;
+        let big = run_am1(&supercell, &params, &opts).unwrap().total_ev / 2.0;
+        let mesh = run_pbc_scf(
+            &primitive,
+            &params,
+            &PbcOptions {
+                kmesh: KMesh::MonkhorstPack([2, 1, 1]),
+                realspace_cutoff: 72.0,
+                exchange_cutoff: exchange,
+                e_tol: 1.0e-10,
+                p_tol: 1.0e-9,
+                ..PbcOptions::default()
+            },
+        )
+        .unwrap()
+        .total_ev;
+        eprintln!("    {a:6.1}   {:+.3e}   {:+.3e}", big - gamma, big - mesh);
+        assert!(
+            (big - mesh).abs() < 2.0e-5,
+            "at {a} Bohr the supercell and the k-mesh differ by {:.3e} eV",
+            big - mesh
+        );
+        sampling.push((big - gamma).abs());
     }
-
-    let tight = results.iter().find(|(a, _)| *a == 9.0).unwrap().1;
-    let workable = results.iter().find(|(a, _)| *a == 12.0).unwrap().1;
-    eprintln!("\n    9 Bohr: {tight:.3e} eV,  12 Bohr: {workable:.3e} eV");
-    assert!(
-        workable < 1.0e-4,
-        "supercell agreement at 12 Bohr should be excellent, got {workable:.3e} eV"
-    );
-    assert!(
-        tight > 100.0 * workable,
-        "the degradation at 9 Bohr should be dramatic; got {tight:.3e} vs {workable:.3e}"
-    );
+    assert!(sampling[0] > 50.0 * sampling[2], "{sampling:?}");
 }
 
 #[test]
@@ -147,9 +157,16 @@ fn keeping_the_image_exchange_diverges() {
     eprintln!("    cell    exchange kept    exchange tapered");
     for a in [20.0_f64, 30.0, 50.0] {
         let cell = Molecule::new(water_atoms()).with_cell(Lattice::cubic(a).unwrap());
-        let kept = run_am1(&cell, &params, &options(4.0 * a, None))
-            .map(|r| r.total_ev - molecular)
-            .unwrap_or(f64::NAN);
+        let kept = run_am1(
+            &cell,
+            &params,
+            &Am1Options {
+                limit_exchange_to_mesh: false,
+                ..options(4.0 * a, None)
+            },
+        )
+        .map(|r| r.total_ev - molecular)
+        .unwrap_or(f64::NAN);
         let tapered = run_am1(&cell, &params, &options(4.0 * a, Some(8.0)))
             .map(|r| r.total_ev - molecular)
             .unwrap_or(f64::NAN);

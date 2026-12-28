@@ -118,12 +118,11 @@ lanthanide parameters (Z = 57–71) require d/f orbitals and the sparkle model, 
 this crate implements; shipping them would produce a parameter block that loads and then
 computes nonsense.
 
-**Constants note.** This crate uses MOPAC7's historical physical constants (`a0 = 0.529167`,
-`1 au = 27.21 eV`, `1 eV = 23.061 kcal/mol`) because the AM1 and RM1 parameters were fitted
-against them; modern MOPAC defaults to CODATA values. Against MOPAC 22's own reference outputs
-for CO₂ this leaves a systematic offset of about **+0.03 kcal/mol** in the heat of formation,
-identically for AM1 and RM1, while optimized bond lengths agree to ~1e-4 Å and Koopmans
-ionization potentials to ~4e-4 eV. See `tests/mopac_reference.rs`, which measures this.
+**Constants note.** This crate uses the CODATA 2018 constants, as MOPAC does (`a0 = 0.529177210903 Å`,
+`1 au = 27.211386245988 eV`, `1 eV = 23.060547830619 kcal/mol`). Releases through 0.2.3 used
+those of MOPAC7 (`0.529167`, `27.21`, `23.061`), which left heats of formation about 0.03 kcal/mol
+from MOPAC's for a small molecule. `tests/mopac_points.rs` holds more than a thousand heats of
+formation against MOPAC 23.2.6.
 
 ## 4. AM1-BCC
 

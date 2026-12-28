@@ -38,7 +38,7 @@ use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
 use am1_rs::fermi::Filling;
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// `n_waters` water molecules on a cubic lattice, each rotated so the cluster has no symmetry to
 /// exploit. See [`SPACING_ANGSTROM`] for why the spacing is what it is.
@@ -91,7 +91,7 @@ fn assert_no_clashes(molecule: &Molecule, label: &str) {
             if i / 3 == j / 3 {
                 continue;
             }
-            worst = worst.min((a.position - b.position).norm() * 0.529167);
+            worst = worst.min((a.position - b.position).norm() * am1_rs::constants::AM1_A0);
         }
     }
     assert!(

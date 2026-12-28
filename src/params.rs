@@ -38,6 +38,9 @@ pub struct Am1Element {
     pub alpha: f64,
     /// AM1 core-core Gaussian corrections `(K, L, M)` (only the nonzero triples).
     pub gauss: Vec<(f64, f64, f64)>,
+    /// Core–core terms that apply only next to particular elements, by the partner's atomic
+    /// number. In AM1 beryllium and boron have some.
+    pub core_beside: Vec<(u8, CoreTerm)>,
     /// Number of valence AOs: 1 for H/He (s only), 4 for s,p elements.
     pub n_orb: usize,
     /// Core charge (valence-electron count).
@@ -57,6 +60,75 @@ pub struct Am1Element {
 impl Am1Element {
     pub fn has_p(&self) -> bool {
         self.n_orb >= 4
+    }
+
+    /// The core–core Gaussians this element contributes to a pair with element `partner`.
+    pub fn gauss_beside(&self, partner: u8) -> &[(f64, f64, f64)] {
+        match self.term_beside(partner) {
+            Some(CoreTerm::Gaussians(g)) => g,
+            _ => &self.gauss,
+        }
+    }
+
+    /// The partner-specific core–core term, if there is one.
+    pub fn term_beside(&self, partner: u8) -> Option<&CoreTerm> {
+        self.core_beside
+            .iter()
+            .find(|(z, _)| *z == partner)
+            .map(|(_, t)| t)
+    }
+}
+
+/// A core–core term that depends on both elements of the pair.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CoreTerm {
+    /// `(K, L, M)` triples used in place of this element's own; the rest of the pair term, the
+    /// partner's Gaussians included, is unchanged.
+    Gaussians(Vec<(f64, f64, f64)>),
+    /// `Z_A Z_B γ (1 + 2x e^{−αR})` (`R` in Å) for the whole pair, with no Gaussians at all.
+    Exponential { alpha: f64, x: f64 },
+}
+
+/// The partner-specific core–core terms of AM1, as in MOPAC 23.2.6 (Apache-2.0).
+fn am1_core_beside(z: u8) -> Vec<(u8, CoreTerm)> {
+    match z {
+        // Boron: H, C and the halogens each see their own Gaussians, every other partner the set
+        // in the table. Dewar, Jie & Zoebisch, Organometallics 7, 513 (1988);
+        // `src/integrals/ccrep.F90`.
+        5 => {
+            let halogen = vec![(0.359244, 9.0, 0.819351), (0.074729, 9.0, 1.574414)];
+            let mut sets = vec![
+                (
+                    1,
+                    vec![(0.412253, 10.0, 0.832586), (-0.149917, 6.0, 1.186220)],
+                ),
+                (
+                    6,
+                    vec![(0.261751, 8.0, 1.063995), (0.050275, 5.0, 1.936492)],
+                ),
+            ];
+            sets.extend([9, 17, 35, 53].map(|z| (z, halogen.clone())));
+            sets.into_iter()
+                .map(|(z, g)| (z, CoreTerm::Gaussians(g)))
+                .collect()
+        }
+        // Beryllium belongs to the elements MOPAC reparameterized with diatomic core terms;
+        // `src/models/alpb_and_xfac_am1.F90`, elements this crate covers.
+        4 => [
+            (1, 1.521999, 0.535972),
+            (4, 0.999154, 0.441202),
+            (6, 0.999473, 0.132557),
+            (7, 0.999523, 0.099561),
+            (8, 2.816061, 1.104010),
+            (9, 1.866431, 0.411014),
+            (16, 0.999448, 0.200086),
+            (17, 1.382661, 0.211418),
+            (35, 1.166450, 0.193603),
+            (53, 0.999470, 0.101571),
+        ]
+        .map(|(z, alpha, x)| (z, CoreTerm::Exponential { alpha, x }))
+        .to_vec(),
+        _ => Vec::new(),
     }
 }
 
@@ -80,7 +152,7 @@ impl Am1Parameters {
     /// # Why this is cached
     ///
     /// Building a set is not free: it parses a hundred-odd CSV rows and then, per element, runs
-    /// the **secant solves** for `rho1` and `rho2` ([`derive_parameters`]). That is invisible
+    /// the **secant solves** for `rho1` and `rho2` (`derive_parameters`). That is invisible
     /// against a large molecule and dominant against a small one — and every function on the
     /// Python surface calls this at its top, so a molecular-dynamics loop on a water molecule was
     /// paying for it on every step. It is a fixed per-call cost, which is exactly the kind a
@@ -105,6 +177,11 @@ impl Am1Parameters {
         let build = |text: &str| -> std::result::Result<Am1Parameters, String> {
             let mut params = Self::from_csv(text).map_err(|e| e.to_string())?;
             params.method = method;
+            if method == NddoMethod::Am1 {
+                for (z, element) in params.elements.iter_mut() {
+                    element.core_beside = am1_core_beside(*z);
+                }
+            }
             Ok(params)
         };
         let slot = match method {
@@ -167,20 +244,46 @@ impl Am1Parameters {
         ];
 
         let mut elements = HashMap::new();
+        let c_sym = cols.iter().position(|c| c == "sym");
         for (idx, line) in lines.enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            // Every field but the element symbol has to be a number. A parameter that failed to
+            // parse used to become zero, which is a different method rather than an error.
+            let row = idx + 1;
             let f: Vec<f64> = line
                 .split(',')
-                .map(|s| s.trim().parse::<f64>().unwrap_or(0.0))
-                .collect();
-            let z = f[ci_n] as u8;
+                .enumerate()
+                .map(|(c, s)| match s.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => Ok(v),
+                    _ if Some(c) == c_sym => Ok(0.0),
+                    _ => Err(Am1Error::InvalidInput(format!(
+                        "parameter table row {row}: `{}` in column `{}` is not a number",
+                        s.trim(),
+                        cols.get(c).map(String::as_str).unwrap_or("?")
+                    ))),
+                })
+                .collect::<Result<_>>()?;
+            if f.len() != cols.len() {
+                return Err(Am1Error::InvalidInput(format!(
+                    "parameter table row {row} has {} fields, the header has {}",
+                    f.len(),
+                    cols.len()
+                )));
+            }
             // Only keep elements that are actually parametrized (nonzero U_ss or beta_s).
             if f[c_uss] == 0.0 && f[c_bs] == 0.0 {
                 continue;
             }
+            let z = f[ci_n];
+            if z.fract() != 0.0 || !(1.0..data_tables::QN.len() as f64).contains(&z) {
+                return Err(Am1Error::InvalidInput(format!(
+                    "parameter table row {row}: {z} is not an atomic number this crate knows"
+                )));
+            }
+            let z = z as u8;
             let zeta_p = f[c_zp];
             let n_orb = if zeta_p > 0.0 { 4 } else { 1 };
             let mut gauss = Vec::new();
@@ -194,6 +297,11 @@ impl Am1Parameters {
             let n = data_tables::QN[z as usize];
             let zeta_s = f[c_zs];
             let g_ss = f[c_gss];
+            if !(g_ss > 0.0 && zeta_s > 0.0) {
+                return Err(Am1Error::InvalidInput(format!(
+                    "parameter table row {row}: g_ss and zeta_s must be positive for Z={z}"
+                )));
+            }
             let g_pp = f[c_gpp];
             let g_p2 = f[c_gp2];
             let h_sp = f[c_hsp];
@@ -237,6 +345,7 @@ impl Am1Parameters {
                     h_sp,
                     alpha: f[c_alpha],
                     gauss,
+                    core_beside: Vec::new(),
                     n_orb,
                     core_charge: data_tables::core_charge(z),
                     eheat_ev: data_tables::EHEAT_KCAL[zi] / crate::constants::EV_TO_KCAL,
@@ -248,7 +357,6 @@ impl Am1Parameters {
                     rho2,
                 },
             );
-            let _ = idx;
         }
         if elements.is_empty() {
             return Err(Am1Error::InvalidInput(

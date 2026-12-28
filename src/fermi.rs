@@ -123,7 +123,16 @@ fn fermi_dirac(x: f64) -> f64 {
 /// silently returning a filling that does not hold the electrons it was given.
 pub fn fill(levels: &[Level], n_electrons: f64, filling: Filling) -> Result<Occupations> {
     let capacity: f64 = levels.iter().map(|l| l.weight).sum();
-    if n_electrons < -1.0e-9 {
+    if let Some(l) = levels
+        .iter()
+        .find(|l| !l.energy.is_finite() || !l.weight.is_finite())
+    {
+        return Err(Am1Error::InvalidInput(format!(
+            "cannot fill a level of energy {} and weight {}",
+            l.energy, l.weight
+        )));
+    }
+    if !n_electrons.is_finite() || n_electrons < -1.0e-9 {
         return Err(Am1Error::InvalidInput(format!(
             "cannot fill {n_electrons} electrons"
         )));
@@ -205,6 +214,47 @@ fn fill_aufbau(levels: &[Level], n_electrons: f64) -> Occupations {
     }
 }
 
+/// Bands closer than this (eV) at the Fermi level touch.
+const TOUCHING: f64 = 1.0e-3;
+
+/// Refuse a response for bands that touch at the Fermi level.
+///
+/// Two levels that symmetry makes equal come out of the diagonalization a rounding apart, one of
+/// them is filled and the other not, and the occupations look like those of an insulator. The
+/// response between them has their difference for a denominator.
+///
+/// Refuse it as well when some points hold more full bands than others, `bands` levels to a point. A
+/// band that crosses the Fermi level between the points can leave every occupation whole and a gap in
+/// the list, and it is a metal all the same.
+pub(crate) fn require_gap(levels: &[Level], fractions: &[f64], bands: usize) -> Result<()> {
+    let full = |point: &[f64]| point.iter().filter(|f| **f > 0.5).count();
+    let mut counts = fractions.chunks(bands.max(1)).map(full);
+    let first = counts.next();
+    if let Some(other) = counts.find(|n| Some(*n) != first) {
+        return Err(Am1Error::InvalidInput(format!(
+            "a response needs a gap, and here a band crosses the Fermi level between the k points: \
+             {} bands are full at one of them and {other} at another. This is a metal",
+            first.unwrap_or(0)
+        )));
+    }
+    let (mut top, mut bottom) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (l, f) in levels.iter().zip(fractions) {
+        if *f > 0.5 {
+            top = top.max(l.energy);
+        } else {
+            bottom = bottom.min(l.energy);
+        }
+    }
+    if bottom - top > TOUCHING {
+        return Ok(());
+    }
+    Err(Am1Error::InvalidInput(format!(
+        "a response needs a gap, and at this sampling the highest occupied band ({top:.5} eV) \
+         touches the lowest empty one ({bottom:.5} eV): a metal, or a symmetric structure that \
+         would rather distort"
+    )))
+}
+
 fn fill_fermi(levels: &[Level], n_electrons: f64, kt: f64) -> Occupations {
     // Bracket the chemical potential, then bisect. The electron count is monotone in mu, so
     // bisection cannot miss and needs no derivative.
@@ -244,6 +294,22 @@ fn fill_fermi(levels: &[Level], n_electrons: f64, kt: f64) -> Occupations {
         }
     }
 
+    // In a gap much wider than `kT` any `mu` gives the count, and the bisection stops at whichever
+    // it meets first. The middle is the limit from finite temperature, and what is meant.
+    let edge = |below: bool| {
+        let side = levels.iter().filter(|l| (l.energy < mu) == below);
+        let e = side.map(|l| l.energy);
+        if below {
+            e.fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            e.fold(f64::INFINITY, f64::min)
+        }
+    };
+    let middle = 0.5 * (edge(true) + edge(false));
+    if middle.is_finite() && (count(middle) - n_electrons).abs() < 1.0e-12 {
+        mu = middle;
+    }
+
     let fractions: Vec<f64> = levels
         .iter()
         .map(|l| fermi_dirac((l.energy - mu) / kt))
@@ -281,6 +347,26 @@ fn totals(levels: &[Level], fractions: &[f64]) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fermi_level_of_an_insulator_is_in_the_middle_of_its_gap() {
+        let level = |energy| Level {
+            energy,
+            weight: 2.0,
+        };
+        let levels = [-20.0, -11.0, 3.0, 9.0].map(level);
+        for kt in [0.0, 1.0e-3, 0.02, 0.05, 0.1, 0.2] {
+            let o = fill(&levels, 4.0, Filling::Fermi { kt }).unwrap();
+            assert!(
+                (o.fermi_energy + 4.0).abs() < 1.0e-9,
+                "{kt}: {}",
+                o.fermi_energy
+            );
+            assert!((o.electrons - 4.0).abs() < 1.0e-12);
+        }
+        assert!(fill(&levels, f64::NAN, Filling::Aufbau).is_err());
+        assert!(fill(&[level(f64::NAN)], 1.0, Filling::Aufbau).is_err());
+    }
 
     fn restricted(energies: &[f64]) -> Vec<Level> {
         energies

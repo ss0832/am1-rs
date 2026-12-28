@@ -4,11 +4,7 @@ use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Am1Error>;
 
-/// Errors raised across the AM1 pipeline.
-///
-/// Parallels `gfn1-rs`'s `Gfn1Error`, renamed and trimmed for the molecular NDDO
-/// method: there is no global-parameter table and no periodic cell, and SCF
-/// non-convergence is reported on the density residual rather than a shell-charge rms.
+/// Everything that can go wrong in a calculation or its input.
 #[derive(Debug)]
 pub enum Am1Error {
     Io(std::io::Error),
@@ -46,6 +42,8 @@ pub enum Am1Error {
     ScfDiverged {
         iterations: usize,
     },
+    /// Whoever started the calculation stopped it. See [`crate::interrupt`].
+    Interrupted,
     /// The coupled-perturbed (CPHF/UCPHF) solve for one or more nuclear perturbations hit its
     /// iteration limit. The orbital-relaxation part of the Hessian would be wrong, so this is
     /// reported rather than folded silently into the result.
@@ -122,6 +120,7 @@ impl fmt::Display for Am1Error {
                  has no overlap with its own periodic images, and a dense crystal violates that \
                  badly. Set AM1_SCF_DEBUG=1 to trace the iteration"
             ),
+            Self::Interrupted => write!(f, "the calculation was interrupted"),
             Self::CphfNotConverged {
                 perturbations,
                 iterations,
@@ -131,14 +130,12 @@ impl fmt::Display for Am1Error {
                 if *unstable {
                     write!(
                         f,
-                        "the CPHF response did not converge for {perturbations} nuclear \
-                         perturbation(s) (worst residual={residual:.3e}), because the orbital \
-                         Hessian is not positive definite: the SCF converged to a saddle point \
-                         in orbital space, not a minimum. The response has no unique variational \
-                         solution there, so no iteration limit or tolerance will fix it. For an \
-                         open-shell system this is usually a spin (UHF) instability -- try a \
-                         different starting guess or reference, or check that the geometry is a \
-                         minimum"
+                        "the SCF solution is a saddle point, not a minimum: for {perturbations} \
+                         nuclear perturbation(s) the orbital Hessian has negative curvature \
+                         (worst residual={residual:.3e}). Its response is not that of a ground \
+                         state, and no iteration limit or tolerance will make it so. With \
+                         `check_stability` off, a setting of the Rust API and of `am1_rs.native`, \
+                         the response of this solution is computed all the same"
                     )
                 } else {
                     write!(

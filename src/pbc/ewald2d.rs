@@ -35,7 +35,8 @@
 //! The `h = 0` term is the one that carries the slab's own depolarizing field: for large `|z|`
 //! it tends to `−2π|z|/A`, the parallel-plate result, which is why a 2D sum needs no
 //! compensating background for a **neutral** cell and why a charged one is not defined without
-//! choosing where the compensating sheet sits. See [`crate::pbc::ewald2d::SheetConvention`].
+//! choosing where the compensating sheet sits: here that of every atom is
+//! neutralized in its own plane.
 //!
 //! # The overflow that makes this delicate
 //!
@@ -58,31 +59,6 @@ use crate::dual::Scalar;
 use crate::error::{Am1Error, Result};
 use crate::lattice::{ImageOffset, Lattice};
 use crate::math::Vec3;
-
-/// How a **charged** slab's compensating background is placed.
-///
-/// A charged two-dimensional cell has no energy until this is chosen, and the choice changes the
-/// answer by a finite amount rather than a small one. The compensating charge is a *sheet*, and
-/// the interaction of a point charge with a sheet is `−2πσ|z − z₀|`: it depends on where the
-/// sheet is put. There is no natural answer the way tin-foil is natural in three dimensions.
-///
-/// So this is never inferred. A neutral slab needs none of it; a charged one must say.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum SheetConvention {
-    /// Refuse. The default: a charged slab returns an error naming this enum rather than a
-    /// number whose convention the caller never chose.
-    #[default]
-    Undefined,
-    /// A uniform neutralizing sheet in the plane `z = z₀`, `z₀` measured along the plane normal
-    /// in Bohr, in the same frame as the atomic coordinates.
-    Sheet { z0: f64 },
-    /// A uniform neutralizing sheet at the charge-weighted mean plane of the cell's atoms.
-    ///
-    /// The least arbitrary choice available, and the one that makes the result invariant under
-    /// rigid translation of the slab along the normal — which `Sheet` is not. Still a
-    /// convention, and still reported as one.
-    CentreOfCharge,
-}
 
 /// A two-dimensional (Parry) Ewald sum for one lattice.
 #[derive(Clone, Debug)]
@@ -115,11 +91,8 @@ pub fn default_alpha_2d(area: f64) -> f64 {
 impl Ewald2D {
     /// Build the sum for `lattice`, which must have exactly two periodic directions.
     ///
-    /// The non-periodic axis must be **orthogonal** to the periodic plane. That is not a
-    /// limitation of Parry's method but of this implementation's bookkeeping: it takes the
-    /// in-plane reciprocal vectors straight from the 3D reciprocal basis, which lie in the plane
-    /// only when the third cell vector is normal to it. A tilted slab is rejected rather than
-    /// silently summed over vectors that are not in the plane.
+    /// The non-periodic vector may point anywhere out of the plane; it is not a repeat, so the
+    /// sum does not depend on it.
     pub fn new(lattice: &Lattice, alpha: f64, accuracy: f64) -> Result<Self> {
         let axes: Vec<usize> = (0..3).filter(|&i| !lattice.periodic[i]).collect();
         if axes.len() != 1 {
@@ -151,16 +124,15 @@ impl Ewald2D {
         }
         let normal = cross / area;
 
-        // Reject a tilted slab rather than summing the wrong vectors.
-        let a_n = lattice.cell.col[normal_axis];
-        let tilt = (a_n.dot(normal).abs() / a_n.norm().max(1.0e-30) - 1.0).abs();
-        if tilt > 1.0e-8 {
-            return Err(Am1Error::InvalidInput(format!(
-                "the two-dimensional Ewald sum needs the non-periodic axis orthogonal to the \
-                 periodic plane; axis {normal_axis} is tilted by {:.3e} rad",
-                (a_n.dot(normal).abs() / a_n.norm()).acos()
-            )));
-        }
+        // The third vector of a slab only says which way is up. Taking it along the normal puts
+        // the reciprocal vectors below in the plane, whatever direction the input gave it.
+        let height = lattice.cell.col[normal_axis].dot(normal);
+        let mut columns = lattice.cell.col;
+        columns[normal_axis] = normal * height;
+        let lattice = &Lattice::new(
+            crate::math::Mat3::from_columns(columns[0], columns[1], columns[2]),
+            lattice.periodic,
+        )?;
 
         // Same accuracy-driven cutoffs as the three-dimensional sum.
         let tol = (-accuracy.ln()).sqrt();
@@ -170,9 +142,9 @@ impl Ewald2D {
         // A slab's real-space sum runs over in-plane translations only, but a pair can be
         // separated along the normal, so the cutoff has to admit every in-plane translation that
         // could still bring an image within range.
-        let diagonal = (a_p + a_q).norm();
+        let reach = 0.5 * (a_p.norm() + a_q.norm());
         let real_images: Vec<ImageOffset> = lattice
-            .image_offsets(real_cutoff + diagonal)
+            .image_offsets(real_cutoff + reach)
             .into_iter()
             .collect();
 
@@ -226,7 +198,7 @@ impl Ewald2D {
     /// ```
     ///
     /// — the Gaussian pieces of `∂W±/∂z` are equal and cancel in `K_z`, which is why it is this
-    /// simple. `W±` is formed through [`Self::wall_term_s`] so neither factor has to be
+    /// simple. `W±` is formed through `Self::wall_term_s` so neither factor has to be
     /// representable on its own.
     pub fn phased_pair_potential(
         &self,
@@ -255,6 +227,8 @@ impl Ewald2D {
             }
             return out;
         }
+
+        let (r, home) = self.lattice.minimum_image_with_offset(r);
 
         // ---- real space: Σ_T e^{iq·T} erfc(α|r+T|)/|r+T| ----
         let two_over_sqrt_pi = 2.0 / sqrt_pi;
@@ -346,7 +320,12 @@ impl Ewald2D {
         // reciprocal sum included it. Independent of `q`, exactly as in three dimensions.
         if exclude_self && r.norm() < 1.0e-10 {
             out.value[0] -= 2.0 * a / sqrt_pi;
+            // The curvature of the origin image's `erf(αr)/r`, taken out like its value.
+            for i in 0..3 {
+                out.hessian[i][i][0] += 4.0 * a.powi(3) / (3.0 * sqrt_pi);
+            }
         }
+        out.times_phase(-q_cart.dot(self.lattice.translation(home)));
         out
     }
 
@@ -409,6 +388,13 @@ impl Ewald2D {
             }
             out
         };
+        // The sum is periodic in `r`, and its image set only reaches separations inside the cell.
+        let home = self
+            .lattice
+            .minimum_image_with_offset(Vec3::new(r[0].val(), r[1].val(), r[2].val()))
+            .1;
+        let t0 = self.lattice.translation(home);
+        let r = [r[0] - t0.x, r[1] - t0.y, r[2] - t0.z];
         let rd = deform(r);
         let mut total = S::cst(0.0);
 
@@ -538,7 +524,14 @@ impl Ewald2D {
             Dual2::var(r.y, 1),
             Dual2::var(r.z, 2),
         ]);
-        v.h
+        let mut h = v.h;
+        if self.lattice.minimum_image(r).norm() < 1.0e-10 {
+            // As in the three-dimensional sum: the atom's own `erf(αr)/r` is not an image.
+            for (i, row) in h.iter_mut().enumerate() {
+                row[i] += 4.0 * self.alpha.powi(3) / (3.0 * std::f64::consts::PI.sqrt());
+            }
+        }
+        h
     }
 }
 
@@ -571,16 +564,22 @@ mod tests {
     }
 
     #[test]
-    fn a_tilted_slab_is_refused_rather_than_summed_wrongly() {
-        let tilted = Lattice::from_vectors(
-            Vec3::new(8.0, 0.0, 0.0),
-            Vec3::new(0.0, 8.0, 0.0),
-            Vec3::new(2.0, 0.0, 30.0), // c is not normal to the ab plane
-            [true, true, false],
-        )
-        .unwrap();
-        let err = Ewald2D::new(&tilted, 0.3, 1.0e-12).unwrap_err();
-        assert!(err.to_string().contains("orthogonal"), "{err}");
+    fn the_vector_out_of_the_plane_does_not_matter() {
+        let slab = |up: Vec3| {
+            let l = Lattice::from_vectors(
+                Vec3::new(7.0, 0.0, 0.0),
+                Vec3::new(1.0, 8.0, 0.0),
+                up,
+                [true, true, false],
+            )
+            .unwrap();
+            Ewald2D::new(&l, 0.3, 1.0e-12).unwrap()
+        };
+        let straight = slab(Vec3::new(0.0, 0.0, 20.0));
+        let tilted = slab(Vec3::new(5.0, -3.0, 20.0));
+        for r in [Vec3::new(1.0, 2.0, 3.0), Vec3::new(30.0, -11.0, 9.0)] {
+            assert!((straight.pair_potential(r) - tilted.pair_potential(r)).abs() < 1.0e-12);
+        }
     }
 
     #[test]

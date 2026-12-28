@@ -39,7 +39,7 @@ use am1_rs::pbc::phonon::ForceConstants;
 use am1_rs::pbc::{born_charges, dielectric_tensor, KMesh, PbcOptions};
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn cubic(a_ang: f64) -> Lattice {
     Lattice::cubic(a_ang * ANG).unwrap()
@@ -227,8 +227,9 @@ fn the_non_analytic_term_matches_its_closed_form() {
             v
         })
         .collect();
-    let a0_sq = (1.0 / 0.529167_f64).powi(2);
-    let prefactor = 4.0 * std::f64::consts::PI / (measure * denom);
+    let a0_sq = am1_rs::constants::ANGSTROM_TO_BOHR.powi(2);
+    let prefactor =
+        4.0 * std::f64::consts::PI * am1_rs::constants::HARTREE_TO_EV / (measure * denom);
 
     let nat = molecule.atoms.len();
     let mut worst = 0.0_f64;

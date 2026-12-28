@@ -17,7 +17,7 @@ use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
 use am1_rs::math::Vec3;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// `n` water molecules on a cubic grid at 4.0 Å, which is far enough that nothing clashes.
 fn water_cluster(n_waters: usize) -> Molecule {

@@ -14,7 +14,7 @@ use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
 use am1_rs::math::Vec3;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// `n` water molecules on a cubic grid at 4.0 Å. The spacing is not arbitrary: closer than about
 /// 4 Å and neighbouring hydrogens land 1.2–1.4 Å apart, which is a broken structure rather than a

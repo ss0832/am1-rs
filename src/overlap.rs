@@ -113,11 +113,29 @@ fn transpose4<T: Copy>(m: [[T; 4]; 4]) -> [[T; 4]; 4] {
     out
 }
 
+/// Decay lengths beyond which an overlap is zero. See [`overlap_locals`].
+const OVERLAP_REACH: f64 = 80.0;
+
 /// `ea` is the higher-(or equal-)quantum-number atom; `r` is the interatomic distance (Bohr).
 /// Generic over the scalar type: instantiated at `f64` for the energy/overlap path, and at
 /// [`Dual`]/[`crate::dual2::Dual2`] (seeding `r` on the displacement) for the exact first/second
 /// radial derivatives. Products are ordered to keep the scalar on the left of any `f64` factor.
+///
+/// An overlap falls as `e^{−ζ r}` with the more diffuse of the two exponents. Past
+/// [`OVERLAP_REACH`] decay lengths it is below 10⁻²², and it is returned as the zero it is: the
+/// kernels build it from `e^{+x}` and `e^{−y}` factors that cancel, and those overflow a few
+/// hundred ångström out, which used to turn two well separated molecules into `NaN`.
 fn overlap_locals<S: Scalar>(ea: &Am1Element, eb: &Am1Element, r: S) -> Result<[S; 5]> {
+    let shell = |e: &Am1Element| {
+        if e.has_p() {
+            e.zeta_s.min(e.zeta_p)
+        } else {
+            e.zeta_s
+        }
+    };
+    if r.val() * shell(ea).min(shell(eb)) > OVERLAP_REACH {
+        return Ok([S::cst(0.0); 5]);
+    }
     let jcall = match (ea.n, eb.n) {
         (1, 1) => 2,
         (2, 1) => 3,

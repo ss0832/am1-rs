@@ -17,7 +17,7 @@ use am1_rs::{
     Am1Parameters, Atom, Molecule, Vec3,
 };
 
-const ANG: f64 = 1.0 / 0.529167; // Angstrom -> Bohr, MOPAC7 a0
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR; // Angstrom -> Bohr
 
 fn mol(spec: &[(u8, [f64; 3])]) -> Molecule {
     Molecule::new(

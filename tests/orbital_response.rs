@@ -39,7 +39,7 @@ use am1_rs::math::Vec3;
 use am1_rs::scf::{run_am1, Am1Options, Am1Result, ScfReference};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 /// Bohr. The error is `ε/2h` from the SCF convergence floor plus `O(h²)` truncation; at `1e-4`
 /// the first dominates and the test measures the SCF tolerance instead of the response.
 const STEP: f64 = 1.0e-3;

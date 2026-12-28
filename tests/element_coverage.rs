@@ -25,7 +25,7 @@
 use am1_rs::constants::covalent_radius_angstrom;
 use am1_rs::{closed_form_gradient, run_am1, Am1Options, Am1Parameters, Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Every element in the bundled AM1 parameter set.
 const ELEMENTS: [u8; 21] = [

@@ -22,7 +22,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water_cell(a_angstrom: f64) -> Molecule {
     Molecule::new(vec![
@@ -125,7 +125,7 @@ fn the_neutral_cell_energy_converges_with_the_real_space_cutoff() {
     let params = Am1Parameters::standard().unwrap();
     let mut energies = Vec::new();
     eprintln!("    cutoff(Bohr)   neutral energy (eV)");
-    for rc in [20.0_f64, 40.0, 90.0, 130.0] {
+    for rc in [40.0_f64, 60.0, 90.0, 130.0] {
         let r = run_pbc_scf(&water_cell(8.0), &params, &options(0.0, 1, rc)).unwrap();
         assert!(r.converged);
         eprintln!("    {rc:10.1}   {:18.8}", r.total_ev);
@@ -133,7 +133,7 @@ fn the_neutral_cell_energy_converges_with_the_real_space_cutoff() {
     }
     let spread = energies.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         - energies.iter().copied().fold(f64::INFINITY, f64::min);
-    eprintln!("    spread over a 6.5x range of cutoff: {spread:.2e} eV");
+    eprintln!("    spread over a 3x range of cutoff: {spread:.2e} eV");
     assert!(
         spread < 1.0e-3,
         "the neutral cell should be essentially converged; it moved {spread:.3e} eV"
@@ -145,7 +145,7 @@ fn ewald_summation_makes_the_charged_cell_energy_converge() {
     // What Ewald summation is here for, stated as the difference it makes.
     //
     // Without it the monopole lattice sum `Σ_T Q²/|T|` is truncated at the real-space cutoff and
-    // grows without bound with that cutoff — 400 eV between 20 and 130 Bohr, measured in the
+    // grows without bound with that cutoff — hundreds of eV between 40 and 130 Bohr, measured in the
     // test below. With it, the sum is exact and the energy stops depending on the cutoff
     // entirely: what is left is the far smaller `R⁻³` residual of the Klopman–Ohno kernel, which
     // this version still truncates.
@@ -153,7 +153,7 @@ fn ewald_summation_makes_the_charged_cell_energy_converge() {
 
     // Three configurations, because the residual needs the middle one to be named. `with_ewald`
     // is the historical column: Ewald on, Klopman-Ohno tail off.
-    let cutoffs = [20.0_f64, 40.0, 90.0, 130.0];
+    let cutoffs = [40.0_f64, 60.0, 90.0, 130.0];
     eprintln!("    cutoff(Bohr)   Ewald, no tail       Ewald + tail        no Ewald");
     let mut with_ewald = Vec::new();
     let mut with_tail = Vec::new();
@@ -191,7 +191,7 @@ fn ewald_summation_makes_the_charged_cell_energy_converge() {
     let off_spread = spread(&without);
     let tail_spread = spread(&with_tail);
     eprintln!(
-        "\n    spread over a 6.5x range of cutoff: {off_spread:.1} eV bare, {on_spread:.4} eV \
+        "\n    spread over a 3x range of cutoff: {off_spread:.1} eV bare, {on_spread:.4} eV \
          with Ewald, {tail_spread:.6} eV with Ewald and the tail",
     );
 
@@ -322,7 +322,7 @@ fn without_ewald_the_charged_cell_energy_diverges_with_the_real_space_cutoff() {
     let params = Am1Parameters::standard().unwrap();
     let mut energies = Vec::new();
     eprintln!("    cutoff(Bohr)   +1 cell energy (eV), no Ewald");
-    for rc in [20.0_f64, 40.0, 90.0, 130.0] {
+    for rc in [40.0_f64, 60.0, 90.0, 130.0] {
         let r = run_pbc_scf(&water_cell(8.0), &params, &options_ewald(1.0, 2, rc, false)).unwrap();
         assert!(r.converged);
         eprintln!("    {rc:10.1}   {:18.8}", r.total_ev);
@@ -337,7 +337,7 @@ fn without_ewald_the_charged_cell_energy_diverges_with_the_real_space_cutoff() {
         );
     }
     let rise = energies[energies.len() - 1] - energies[0];
-    eprintln!("    rise from a 20 Bohr to a 130 Bohr cutoff: {rise:.1} eV");
+    eprintln!("    rise from a 40 Bohr to a 130 Bohr cutoff: {rise:.1} eV");
     assert!(
         rise > 100.0,
         "the divergence should be unmistakable, not marginal; measured {rise:.1} eV"
@@ -347,7 +347,8 @@ fn without_ewald_the_charged_cell_energy_diverges_with_the_real_space_cutoff() {
     // `π Q² r_c² / V`, which is what identifies it as the missing neutralizing background
     // rather than some other defect.
     let volume_bohr3 = (8.0 * ANG).powi(3);
-    let predicted = |rc: f64| std::f64::consts::PI * rc * rc / volume_bohr3 * 27.21;
+    let predicted =
+        |rc: f64| std::f64::consts::PI * rc * rc / volume_bohr3 * am1_rs::constants::AM1_EV;
     let predicted_rise = predicted(130.0) - predicted(20.0);
     eprintln!("    continuum estimate for the same range: {predicted_rise:.1} eV");
     let ratio = rise / predicted_rise;

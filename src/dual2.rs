@@ -10,7 +10,7 @@
 //! analytic (finite-difference-free) skeleton Hessian. The Hessian array is kept full 3×3
 //! (symmetric); the redundant upper/lower entries carry the same value.
 
-use crate::dual::Scalar;
+use crate::dual::{power_term, Scalar};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Value, gradient, and Hessian of a scalar quantity w.r.t. a 3-vector variable.
@@ -235,25 +235,20 @@ impl Scalar for Dual2 {
     }
     #[inline]
     fn powi(self, n: i32) -> Self {
-        let val = self.v.powi(n);
-        if self.v != 0.0 {
-            let d1 = n as f64 * self.v.powi(n - 1);
-            let d2 = n as f64 * (n - 1) as f64 * self.v.powi(n - 2);
-            self.chain(val, d1, d2)
-        } else {
-            self.chain(val, 0.0, 0.0)
-        }
+        let c = n as f64;
+        self.chain(
+            self.v.powi(n),
+            power_term(c, || self.v.powi(n - 1)),
+            power_term(c * (c - 1.0), || self.v.powi(n - 2)),
+        )
     }
     #[inline]
     fn powf(self, x: f64) -> Self {
-        let val = self.v.powf(x);
-        if self.v > 0.0 {
-            let d1 = x * self.v.powf(x - 1.0);
-            let d2 = x * (x - 1.0) * self.v.powf(x - 2.0);
-            self.chain(val, d1, d2)
-        } else {
-            self.chain(val, 0.0, 0.0)
-        }
+        self.chain(
+            self.v.powf(x),
+            power_term(x, || self.v.powf(x - 1.0)),
+            power_term(x * (x - 1.0), || self.v.powf(x - 2.0)),
+        )
     }
     #[inline]
     fn abs(self) -> Self {

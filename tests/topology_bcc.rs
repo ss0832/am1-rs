@@ -18,7 +18,7 @@
 use am1_rs::topology::{BondOrder, Topology};
 use am1_rs::{Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Build a molecule from `(symbol_z, x, y, z)` triples given in Ångström.
 fn mol(atoms: &[(u8, [f64; 3])]) -> Molecule {
@@ -70,32 +70,17 @@ fn benzene_is_aromatic() {
     assert_eq!(ring_bonds, 6, "all six ring bonds should be aromatic");
 }
 
+/// AM1-BCC's idea of an aromatic atom is not Hückel's: any ring of sp2 atoms counts, so azulene's
+/// carbons are of type 16 and so are cyclooctatetraene's. A bond is aromatic in rings of five and
+/// six only.
 #[test]
-fn cycloheptatriene_is_not_aromatic() {
-    // A 7-ring of planar sp2-ish carbons. The previous perception never looked at ring size --
-    // its ring detector returned only a boolean -- so anything sp2 and cyclic came out aromatic.
-    let topo = Topology::perceive(&carbon_ring(7, 1.40));
-    eprintln!(
-        "    C7 ring: smallest ring {:?}, aromatic atoms {}",
-        topo.smallest_ring[0],
-        topo.aromatic.iter().filter(|a| **a).count()
-    );
-    assert_eq!(topo.smallest_ring[0], Some(7));
-    assert!(
-        topo.aromatic.iter().all(|a| !a),
-        "a 7-membered carbocycle is not aromatic"
-    );
-}
-
-#[test]
-fn cyclooctatetraene_is_not_aromatic() {
-    // 8 π electrons: 4n, not 4n+2. Even flattened, Hückel says no.
-    let topo = Topology::perceive(&carbon_ring(8, 1.40));
-    assert_eq!(topo.smallest_ring[0], Some(8));
-    assert!(
-        topo.aromatic.iter().all(|a| !a),
-        "cyclooctatetraene has 8 π electrons and is antiaromatic, not aromatic"
-    );
+fn a_ring_of_seven_or_eight_has_aromatic_atoms_but_no_aromatic_bonds() {
+    for n in [7, 8] {
+        let topo = Topology::perceive(&carbon_ring(n, 1.40));
+        assert_eq!(topo.smallest_ring[0], Some(n));
+        assert!((0..n).all(|i| topo.aromatic[i]));
+        assert!(topo.bonds.iter().all(|b| b.order != BondOrder::Aromatic));
+    }
 }
 
 #[test]
@@ -341,6 +326,56 @@ fn an_unparameterized_element_is_reported_rather_than_typed_as_zero_in_silence()
 }
 
 #[test]
+fn sulfur_and_phosphorus_with_more_than_four_neighbours_are_reported() {
+    // antechamber refuses these. They came back as an untyped sulfur and a phosphine, and nothing
+    // was said.
+    let (d, e) = (1.56, 1.0);
+    let octahedron = [
+        [e, 0.0, 0.0],
+        [-e, 0.0, 0.0],
+        [0.0, e, 0.0],
+        [0.0, -e, 0.0],
+        [0.0, 0.0, e],
+        [0.0, 0.0, -e],
+    ];
+    for (z, neighbours) in [(16, 6), (15, 6), (15, 5)] {
+        let mut atoms = vec![(z, [0.0; 3])];
+        atoms.extend(
+            octahedron[..neighbours]
+                .iter()
+                .map(|x| (9, x.map(|c| c * d))),
+        );
+        let topo = Topology::perceive(&mol(&atoms));
+        let said = topo
+            .warnings
+            .iter()
+            .any(|w| w.contains("atom 0") && w.contains("neighbors"));
+        assert!(said, "Z {z} with {neighbours}: {:?}", topo.warnings);
+    }
+}
+
+#[test]
+fn a_proton_shared_equally_is_reported() {
+    // H5O2+. Which oxygen it is given to decides between two sets of charges.
+    let dimer = |z: f64| {
+        mol(&[
+            (8, [0.0, 0.0, 1.2]),
+            (1, [0.8, 0.3, 1.6]),
+            (1, [-0.8, 0.3, 1.6]),
+            (1, [0.0, 0.0, z]),
+            (8, [0.0, 0.0, -1.2]),
+            (1, [0.3, 0.8, -1.6]),
+            (1, [0.3, -0.8, -1.6]),
+        ])
+    };
+    let shared = |z: f64| {
+        let topo = Topology::perceive(&dimer(z));
+        topo.warnings.iter().any(|w| w.contains("shared"))
+    };
+    assert!(shared(0.0) && shared(0.005) && !shared(0.1));
+}
+
+#[test]
 fn a_fully_typed_molecule_reports_nothing() {
     // The complement: a warning that always fires is as useless as one that never does.
     let params = am1_rs::Am1Parameters::standard().unwrap();
@@ -432,8 +467,13 @@ fn a_carboxylate_gets_equivalent_oxygens_and_an_acid_does_not() {
         r.atom_types, r.charges[1], r.charges[2]
     );
     assert!(r.warnings.is_empty());
+    // The hydroxyl carbon's correction is that of a single C–O bond, 0.0901, and the carbonyl's
+    // that of a double one, 0.1890. Up to 1.0 the C–OH bond (1.32 Å here) was taken for a double
+    // one as well, which put -0.76 on the hydroxyl oxygen.
+    assert!((r.charges[1] - (r.mulliken[1] - 0.1890)).abs() < 1.0e-9);
+    assert!((r.charges[2] - (r.mulliken[2] - 0.0901 - 0.2010)).abs() < 1.0e-9);
     assert!(
-        (r.charges[1] - r.charges[2]).abs() > 0.05,
+        r.charges[1] - r.charges[2] > 0.04,
         "a carbonyl and a hydroxyl oxygen must differ; got {:.4} and {:.4}",
         r.charges[1],
         r.charges[2]

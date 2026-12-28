@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! L-BFGS geometry optimization on the AM1 energy surface (Rust-native), driven by the
-//! Hellmann-Feynman nuclear gradient from [`crate::gradient`]. Positions are Bohr
-//! internally; gradients are eV/Bohr. Mirrors gfn1-rs's `optimizer.rs` structure.
+//! L-BFGS geometry optimization on the AM1 energy surface, driven by the closed-form gradient of
+//! [`crate::gradient`]. Positions are Bohr internally; gradients are eV/Bohr.
+//!
+//! The descent itself, `minimize`, is shared by the molecular, the divide-and-conquer and the
+//! periodic relaxations, which differ in their variables and in what they carry along.
+//!
+//! A relaxation follows the gradient, so a start that a symmetry keeps from bending (a linear
+//! water, a planar ammonia) stays on that symmetry and converges to a saddle point. A vibrational
+//! analysis of the result tells.
 
-use crate::error::Result;
-use crate::gradient::closed_form_gradient;
+use crate::error::{Am1Error, Result};
+use crate::gradient::closed_form_gradient_from;
 use crate::math::Vec3;
 use crate::params::Am1Parameters;
-use crate::scf::{run_am1, Am1Options, Am1Result};
+use crate::scf::{Am1Options, Am1Result};
 use crate::system::Molecule;
 
 #[derive(Clone, Debug)]
@@ -16,8 +22,6 @@ pub struct OptOptions {
     pub max_iter: usize,
     /// Convergence on the max gradient component (eV/Bohr).
     pub gtol: f64,
-    /// Finite-difference step for the gradient (Bohr).
-    pub grad_step: f64,
     /// L-BFGS history length.
     pub history: usize,
 }
@@ -27,7 +31,6 @@ impl Default for OptOptions {
         Self {
             max_iter: 200,
             gtol: 1.0e-3,
-            grad_step: 5.0e-4,
             history: 8,
         }
     }
@@ -42,8 +45,10 @@ impl Default for OptOptions {
 /// * the initial scaling on an **empty** history is `0.1 / max|g|`, a deliberately short first
 ///   step — a plain `H₀ = I` moves an atom by the full gradient in eV/Bohr, which for a bad
 ///   starting geometry is several Bohr;
-/// * a curvature pair is only stored when `sᵀy > 0`, because a non-positive one would make the
-///   implicit Hessian indefinite and the next direction uphill.
+/// * a curvature pair is only stored when `sᵀy` is positive on the scale of `|s||y|`, because a
+///   non-positive one would make the implicit Hessian indefinite and the next direction uphill.
+///   (An absolute threshold, as through 0.2.3, also discards every pair of a soft variable near
+///   its minimum, and a cell relaxation then creeps on a stale scaling for ever.)
 #[derive(Clone, Debug)]
 pub struct Lbfgs {
     s: Vec<Vec<f64>>,
@@ -93,8 +98,9 @@ impl Lbfgs {
         }
         let mut d: Vec<f64> = q.iter().map(|v| -v).collect();
         // Guard against uphill directions.
-        if dot(&d, g) > 0.0 {
-            d = g.iter().map(|v| -v).collect();
+        let slope = dot(&d, g);
+        if !slope.is_finite() || slope >= 0.0 {
+            d = g.iter().map(|v| -v * 0.1 / max_grad.max(1.0e-6)).collect();
         }
         d
     }
@@ -102,7 +108,8 @@ impl Lbfgs {
     /// Record a curvature pair, dropping it when it would make the implicit Hessian indefinite.
     pub fn push(&mut self, s: Vec<f64>, y: Vec<f64>) {
         let sy = dot(&s, &y);
-        if sy <= 1.0e-10 {
+        let floor = 1.0e-10 * (dot(&s, &s) * dot(&y, &y)).sqrt();
+        if sy.is_nan() || floor.is_nan() || sy <= floor {
             return;
         }
         self.s.push(s);
@@ -114,6 +121,188 @@ impl Lbfgs {
             self.rho.remove(0);
         }
     }
+}
+
+/// Why a relaxation stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Termination {
+    /// Every criterion is met.
+    Converged,
+    /// [`OptOptions::max_iter`] steps were taken.
+    IterationLimit,
+    /// No point along the search direction lowers the energy, even from a fresh start: the
+    /// surface is flat or uneven at the resolution the SCF tolerances leave.
+    LineSearch,
+    /// No energy could be had anywhere along the search direction; the last error met.
+    Calculation(String),
+}
+
+impl std::fmt::Display for Termination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Converged => write!(f, "converged"),
+            Self::IterationLimit => write!(f, "reached the iteration limit"),
+            Self::LineSearch => write!(f, "found no lower energy along the search direction"),
+            Self::Calculation(e) => write!(f, "could not calculate the next geometry: {e}"),
+        }
+    }
+}
+
+/// A point on the surface, with whatever the caller wants to keep of the calculation there.
+pub(crate) struct Point<S> {
+    pub x: Vec<f64>,
+    pub energy: f64,
+    pub gradient: Vec<f64>,
+    /// Whether the caller's own criteria are met here.
+    pub converged: bool,
+    /// Whether the surface ends here: the caller has to set it up anew before going on.
+    pub edge: bool,
+    pub state: S,
+}
+
+/// How [`minimize`] steps.
+pub(crate) struct Descent<'a> {
+    pub max_iter: usize,
+    pub history: usize,
+    /// Rise in energy (eV) that is not distinguishable from none. Within it a trial is accepted
+    /// if it brings the gradient down.
+    pub noise: f64,
+    /// The factor, at most one, by which a step has to be shortened to be of a sensible length.
+    pub limit: &'a dyn Fn(&[f64]) -> f64,
+}
+
+/// Walk downhill from `start` until its criteria are met or there is nothing more to do.
+///
+/// Returns the last point, the number of steps taken and the reason for stopping, or an error if the
+/// calculation was interrupted. `accepted` sees
+/// every step. Where the last point is an [`edge`](Point::edge) that is the reason, whatever is
+/// returned beside it.
+pub(crate) fn minimize<S>(
+    start: Point<S>,
+    how: &Descent<'_>,
+    mut evaluate: impl FnMut(Vec<f64>) -> Result<Point<S>>,
+    mut accepted: impl FnMut(&Point<S>),
+) -> Result<(Point<S>, usize, Termination)> {
+    let mut at = start;
+    let mut memory = Lbfgs::new(how.history);
+    for steps in 0.. {
+        if at.converged {
+            return Ok((at, steps, Termination::Converged));
+        }
+        if steps >= how.max_iter {
+            return Ok((at, steps, Termination::IterationLimit));
+        }
+        let largest = max_abs(at.gradient.iter().copied());
+        let next = loop {
+            let mut d = memory.direction(&at.gradient, largest);
+            let shrink = (how.limit)(&d).min(1.0);
+            d.iter_mut().for_each(|v| *v *= shrink);
+            let slope = dot(&at.gradient, &d);
+
+            // Backtracking with the Armijo condition.
+            let mut step = 1.0;
+            let mut failure;
+            let found = loop {
+                let mut x = at.x.clone();
+                axpy(&mut x, step, &d);
+                match evaluate(x) {
+                    Ok(p) => {
+                        failure = None;
+                        let down = p.energy <= at.energy + 1.0e-4 * step * slope;
+                        let level = p.energy <= at.energy + how.noise
+                            && max_abs(p.gradient.iter().copied()) < largest;
+                        if down || level {
+                            break Ok(p);
+                        }
+                    }
+                    Err(Am1Error::Interrupted) => return Err(Am1Error::Interrupted),
+                    Err(e) => failure = Some(e),
+                }
+                step *= 0.5;
+                if step < 1.0e-7 {
+                    break Err(failure);
+                }
+            };
+            let failure = match found {
+                Ok(p) => break p,
+                Err(failure) => failure,
+            };
+            if memory.s.is_empty() {
+                let why = match failure {
+                    Some(e) => Termination::Calculation(e.to_string()),
+                    None => Termination::LineSearch,
+                };
+                return Ok((at, steps, why));
+            }
+            // The curvature gathered so far may be what misled it: once more, from none.
+            memory = Lbfgs::new(how.history);
+        };
+        memory.push(
+            next.x.iter().zip(&at.x).map(|(a, b)| a - b).collect(),
+            next.gradient
+                .iter()
+                .zip(&at.gradient)
+                .map(|(a, b)| a - b)
+                .collect(),
+        );
+        at = next;
+        accepted(&at);
+        if at.edge {
+            return Ok((at, steps + 1, Termination::IterationLimit));
+        }
+    }
+    unreachable!("the loop above has no end but its returns")
+}
+
+/// A force that has to come below nothing never does.
+pub(crate) fn check_force_tolerance(gtol: f64) -> Result<()> {
+    if gtol > 0.0 && gtol.is_finite() {
+        return Ok(());
+    }
+    Err(Am1Error::InvalidInput(format!(
+        "gtol must be a positive, finite number, got {gtol}"
+    )))
+}
+
+/// The largest magnitude, or NaN if there is one: `f64::max` would drop it, and a NaN force would
+/// read as a converged one.
+pub(crate) fn max_abs(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(0.0, |m: f64, v| {
+        if m.is_nan() || v.is_nan() {
+            f64::NAN
+        } else {
+            m.max(v.abs())
+        }
+    })
+}
+
+/// The longest move of an atom allowed in one step, Bohr.
+pub(crate) const MAX_ATOM_STEP: f64 = 0.5;
+
+/// The factor that keeps every atom's move within [`MAX_ATOM_STEP`].
+pub(crate) fn limit_atom_steps(d: &[f64]) -> f64 {
+    let longest = d
+        .chunks_exact(3)
+        .map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt())
+        .fold(0.0, f64::max);
+    if longest > MAX_ATOM_STEP {
+        MAX_ATOM_STEP / longest
+    } else {
+        1.0
+    }
+}
+
+/// Refuse a surface with no minimum: a charged molecule in a uniform field runs away along it.
+pub(crate) fn check_bounded(molecule: &Molecule, options: &Am1Options) -> Result<()> {
+    let in_field = options.electric_field.is_some_and(|f| f.norm() > 0.0);
+    let charge = options.charge;
+    if in_field && charge.abs() > 1.0e-9 && !molecule.atoms.is_empty() {
+        return Err(Am1Error::InvalidInput(format!(
+            "a molecule of charge {charge} in a uniform electric field has no equilibrium \
+             geometry: the field accelerates it as a whole. Relax it without the field"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -129,104 +318,84 @@ pub struct OptResult {
     pub molecule: Molecule,
     pub scf: Am1Result,
     pub converged: bool,
+    /// Steps taken: one less than there are points in [`Self::trajectory`].
     pub iterations: usize,
+    pub termination: Termination,
     pub trajectory: Vec<OptStep>,
 }
 
+/// Relax the atoms.
+///
+/// The lowest SCF state is searched for at the first geometry and at the last, and followed in
+/// between: the search takes ten times as long as the rest of a step. If another state has come to
+/// lie below by the end, the relaxation goes on in that one.
 pub fn optimize(
     molecule: &Molecule,
     params: &Am1Parameters,
     scf_options: &Am1Options,
     opt: &OptOptions,
 ) -> Result<OptResult> {
-    let nat = molecule.atoms.len();
-    let ndof = 3 * nat;
-    let mut mol = molecule.clone();
-
-    let mut x = flatten(&mol);
-    let grad0 = closed_form_gradient(&mol, params, scf_options)?;
-    let mut g = flatten_grad(&grad0.gradient);
-    let mut energy = grad0.energy_ev;
-    let mut scf = grad0.scf;
-    let mut max_grad = grad0.max_gradient;
-
-    let mut memory = Lbfgs::new(opt.history);
-
-    let mut trajectory = vec![OptStep {
-        energy_ev: energy,
-        heat_of_formation_kcal: scf.heat_of_formation_kcal,
-        max_gradient: max_grad,
-        positions: unflatten(&x),
-    }];
-
-    let mut converged = max_grad < opt.gtol;
+    check_force_tolerance(opt.gtol)?;
+    // Under a cell the cutoffs are settled once, for the structure the run starts from.
+    let options = scf_options.prepared(molecule)?.1;
+    check_bounded(molecule, &options)?;
+    let evaluate = |x: Vec<f64>, near: Option<&Am1Result>| {
+        let mut m = molecule.clone();
+        set_positions(&mut m, &x);
+        let g = closed_form_gradient_from(near, &m, params, &options)?;
+        Ok(Point {
+            x,
+            energy: g.energy_ev,
+            converged: g.max_gradient < opt.gtol,
+            gradient: flatten_grad(&g.gradient),
+            edge: false,
+            state: (m, g.scf),
+        }) as Result<Point<(Molecule, Am1Result)>>
+    };
+    let step_of = |p: &Point<(Molecule, Am1Result)>| OptStep {
+        energy_ev: p.energy,
+        heat_of_formation_kcal: p.state.1.heat_of_formation_kcal,
+        max_gradient: max_abs(p.gradient.iter().copied()),
+        positions: unflatten(&p.x),
+    };
+    let mut start = evaluate(flatten(molecule), None)?;
+    let mut trajectory = vec![step_of(&start)];
     let mut iterations = 0;
-
-    for iter in 0..opt.max_iter {
-        iterations = iter + 1;
-        if converged {
-            break;
+    let (end, termination) = loop {
+        let how = Descent {
+            max_iter: opt.max_iter - iterations,
+            history: opt.history,
+            noise: 1.0e-7,
+            limit: &limit_atom_steps,
+        };
+        // The state of the last point accepted: one that a rejected step came to is not followed back.
+        let near = std::cell::RefCell::new(start.state.1.clone());
+        let next = |x: Vec<f64>| evaluate(x, Some(&near.borrow()));
+        let (end, steps, termination) = minimize(start, &how, next, |p| {
+            near.replace(p.state.1.clone());
+            trajectory.push(step_of(p));
+        })?;
+        if steps == 0 {
+            break (end, termination);
         }
-
-        let d = memory.direction(&g, max_grad);
-
-        // Backtracking Armijo line search.
-        let g_dot_d = dot(&g, &d);
-        let mut step = 1.0;
-        let c1 = 1.0e-4;
-        let mut x_new;
-        let mut ok = false;
-        loop {
-            x_new = x.clone();
-            axpy(&mut x_new, step, &d);
-            set_positions(&mut mol, &x_new);
-            if let Ok(r) = run_am1(&mol, params, scf_options) {
-                if r.total_ev <= energy + c1 * step * g_dot_d {
-                    ok = true;
-                    break;
+        iterations += steps;
+        match evaluate(end.x.clone(), None) {
+            Ok(lower) if lower.energy < end.energy - crate::scf_engine::SAME_STATE => {
+                if let Some(last) = trajectory.last_mut() {
+                    *last = step_of(&lower);
                 }
+                start = lower;
             }
-            step *= 0.5;
-            if step < 1.0e-8 {
-                break;
-            }
+            Err(Am1Error::Interrupted) => return Err(Am1Error::Interrupted),
+            _ => break (end, termination),
         }
-        if !ok {
-            // Could not make progress; stop at the current point.
-            set_positions(&mut mol, &x);
-            break;
-        }
-
-        let grad_new = closed_form_gradient(&mol, params, scf_options)?;
-        let g_new = flatten_grad(&grad_new.gradient);
-
-        // Update L-BFGS memory.
-        memory.push(
-            (0..ndof).map(|i| x_new[i] - x[i]).collect(),
-            (0..ndof).map(|i| g_new[i] - g[i]).collect(),
-        );
-
-        x = x_new;
-        g = g_new;
-        energy = grad_new.energy_ev;
-        scf = grad_new.scf;
-        max_grad = grad_new.max_gradient;
-        converged = max_grad < opt.gtol;
-
-        trajectory.push(OptStep {
-            energy_ev: energy,
-            heat_of_formation_kcal: scf.heat_of_formation_kcal,
-            max_gradient: max_grad,
-            positions: unflatten(&x),
-        });
-    }
-
-    set_positions(&mut mol, &x);
+    };
     Ok(OptResult {
-        molecule: mol,
-        scf,
-        converged,
+        molecule: end.state.0,
+        scf: end.state.1,
+        converged: termination == Termination::Converged,
         iterations,
+        termination,
         trajectory,
     })
 }

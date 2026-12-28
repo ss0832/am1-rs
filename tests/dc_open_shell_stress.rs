@@ -46,7 +46,7 @@ use am1_rs::math::Vec3;
 use am1_rs::scf::ScfReference;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water_chain(n: usize, spacing_ang: f64) -> Molecule {
     chain(n, spacing_ang, WATER)
@@ -99,7 +99,7 @@ fn chain(n: usize, spacing_ang: f64, unit: &[(u8, [f64; 3])]) -> Molecule {
 fn scf_options() -> Am1Options {
     Am1Options {
         realspace_cutoff: 40.0,
-        exchange_cutoff: Some(12.0),
+        exchange_cutoff: Some(11.0),
         e_tol: 1.0e-10,
         p_tol: 1.0e-9,
         max_scf: 800,

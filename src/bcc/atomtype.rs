@@ -30,17 +30,13 @@
 //!   pins a bond property to the bond back to the previous atom in the chain (`(N2[db'])`).
 //! * `WILDATOM` expansion for `XX`, `XA`, `XB` and `XD`.
 //!
+//! * chain labels and the constraint on them, `<a1>`, `<a2>` and `a1:a2:any`: the two atoms so
+//!   labelled must be bonded to each other, by any bond. The two `23` rules that carry it are
+//!   about the nitrogen of a five-membered ring, like carbazole's, and not that of diphenylamine.
+//!
 //! Comma-separated environment items must match **distinct** neighbours — `(O1,O1)` is two
-//! oxygens, not one matched twice — so the match is an injective assignment found by backtracking.
-//!
-//! # What is read but not enforced
-//!
-//! Two `23` rules carry chain labels and a trailing constraint, `a1:a2:any`. The labels are parsed
-//! and the constraint is read as its name says — `any` relation between the two labelled atoms,
-//! i.e. no restriction — so those rules are applied on their structural part alone. This is the one
-//! place where the interpretation is a reading of the syntax rather than a transcription of it, and
-//! it is recorded here rather than left silent. It can only move a nitrogen from the `21` fallback
-//! to `23`, which is the direction the file's ordering intends.
+//! oxygens, not one matched twice — and a chain does not come back to an atom it has been
+//! through, so the match is an injective assignment found by backtracking.
 //!
 //! The uppercase strict bond kinds (`SB`, `DB`, `TB`, `AB`, `DL`) and `AR3`..`AR5`, `NR`, `RG3`,
 //! `RG4`, `RG6`..`RG9` are implemented because the language has them, but this file uses none of
@@ -87,7 +83,8 @@ enum Prop {
     NonRing,
     Bond {
         kind: BondKind,
-        count: usize,
+        /// Exactly so many; `None` is any number but zero.
+        count: Option<usize>,
         /// `Some(true)` for the `'` suffix (must form this bond with the predecessor),
         /// `Some(false)` for `''` (must not), `None` for any bond of the atom.
         predecessor: Option<bool>,
@@ -103,6 +100,8 @@ struct Spec {
     /// Empty means `*` — any atom.
     alts: Vec<Alt>,
     props: PropExpr,
+    /// `<a1>`.
+    label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +118,8 @@ struct Rule {
     connections: Option<usize>,
     props: PropExpr,
     env: Vec<EnvItem>,
+    /// Pairs of labels whose atoms must be bonded.
+    bonded: Vec<(String, String)>,
 }
 
 /// The parsed definition file, built once per process.
@@ -169,7 +170,15 @@ fn rule_matches(rule: &Rule, molecule: &Molecule, topo: &Topology, atom: usize) 
     if !props_hold(&rule.props, topo, atom, None) {
         return false;
     }
-    match_env(&rule.env, molecule, topo, atom, None)
+    let goals = rule.env.iter().map(|item| (item, vec![atom])).collect();
+    satisfy(
+        goals,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        rule,
+        molecule,
+        topo,
+    )
 }
 
 fn props_hold(expr: &PropExpr, topo: &Topology, atom: usize, predecessor: Option<usize>) -> bool {
@@ -180,15 +189,19 @@ fn props_hold(expr: &PropExpr, topo: &Topology, atom: usize, predecessor: Option
     })
 }
 
+/// `RG`. The definition file says "Ring (from 3-membered to nine-membered)", but the program goes
+/// up to ten: the carbonyl of a larger lactone is that of an ordinary ester.
+fn in_ring(topo: &Topology, atom: usize, size: Option<usize>) -> bool {
+    topo.rings
+        .iter()
+        .any(|r| r.counted && r.atoms.contains(&atom) && size.is_none_or(|n| n == r.size()))
+}
+
 fn prop_holds(prop: Prop, topo: &Topology, atom: usize, predecessor: Option<usize>) -> bool {
     match prop {
         Prop::Aromatic => topo.aromatic[atom],
-        Prop::NonRing => !topo.in_ring[atom],
-        Prop::InRing(None) => topo.in_ring[atom],
-        Prop::InRing(Some(n)) => topo
-            .rings
-            .iter()
-            .any(|r| r.size() == n && r.atoms.contains(&atom)),
+        Prop::NonRing => !in_ring(topo, atom, None),
+        Prop::InRing(size) => in_ring(topo, atom, size),
         Prop::Bond {
             kind,
             count,
@@ -201,7 +214,7 @@ fn prop_holds(prop: Prop, topo: &Topology, atom: usize, predecessor: Option<usiz
                     .enumerate()
                     .filter(|(k, b)| (b.i == atom || b.j == atom) && bond_is(topo, *k, kind))
                     .count();
-                have >= count
+                count.map_or(have > 0, |n| have == n)
             }
             Some(want) => {
                 let Some(prev) = predecessor else {
@@ -239,67 +252,59 @@ fn spec_matches(
 ) -> bool {
     let z = molecule.atoms[atom].z;
     let cn = topo.neighbors[atom].len();
-    // `map_or(true, ..)` rather than `is_none_or`: the latter is Rust 1.82 and this crate's
-    // declared MSRV is 1.75, which CI checks.
-    #[allow(clippy::unnecessary_map_or)]
     let element_ok = spec.alts.is_empty()
         || spec.alts.iter().any(|a| {
-            a.z.map_or(true, |want| want == z) && a.connections.map_or(true, |want| want == cn)
+            a.z.is_none_or(|want| want == z) && a.connections.is_none_or(|want| want == cn)
         });
     element_ok && props_hold(&spec.props, topo, atom, predecessor)
 }
 
-/// Match a comma-separated environment against the neighbours of `atom`, injectively.
+/// Find an atom for every item of an environment, by backtracking.
 ///
-/// The predecessor is excluded from the candidates so a pattern cannot satisfy itself by walking
-/// back the way it came: `(C3(O1))` on an amide nitrogen has to find an oxygen on the carbon, not
-/// rediscover the nitrogen.
-fn match_env(
-    items: &[EnvItem],
+/// Each goal is an item with the chain of atoms that leads to it, the last being the one it must be
+/// bonded to. No chain visits an atom twice, so that `(C3(O1))` on an amide nitrogen has to find an
+/// oxygen on the carbon and not rediscover the nitrogen; and no two items as far down their chains
+/// share an atom. `taken` holds the atoms found with their depth, `labels` those of the labelled
+/// items.
+fn satisfy<'r>(
+    mut goals: Vec<(&'r EnvItem, Vec<usize>)>,
+    taken: &mut Vec<(usize, usize)>,
+    labels: &mut Vec<(&'r str, usize)>,
+    rule: &'r Rule,
     molecule: &Molecule,
     topo: &Topology,
-    atom: usize,
-    predecessor: Option<usize>,
 ) -> bool {
-    if items.is_empty() {
-        return true;
-    }
-    let candidates: Vec<usize> = topo.neighbors[atom]
-        .iter()
-        .copied()
-        .filter(|&n| Some(n) != predecessor)
-        .collect();
-    let mut used = vec![false; candidates.len()];
-    assign_items(items, 0, &candidates, &mut used, molecule, topo, atom)
-}
-
-fn assign_items(
-    items: &[EnvItem],
-    at: usize,
-    candidates: &[usize],
-    used: &mut [bool],
-    molecule: &Molecule,
-    topo: &Topology,
-    parent: usize,
-) -> bool {
-    let Some(item) = items.get(at) else {
-        return true;
+    let Some((item, chain)) = goals.pop() else {
+        let at = |name: &str| labels.iter().find(|(l, _)| *l == name).map(|(_, a)| *a);
+        return rule.bonded.iter().all(|(x, y)| match (at(x), at(y)) {
+            (Some(x), Some(y)) => topo.neighbors[x].contains(&y),
+            _ => false,
+        });
     };
-    for (slot, &cand) in candidates.iter().enumerate() {
-        if used[slot] {
+    let parent = chain[chain.len() - 1];
+    for &atom in &topo.neighbors[parent] {
+        let place = (chain.len(), atom);
+        if chain.contains(&atom)
+            || taken.contains(&place)
+            || !spec_matches(&item.spec, molecule, topo, atom, Some(parent))
+        {
             continue;
         }
-        if !spec_matches(&item.spec, molecule, topo, cand, Some(parent)) {
-            continue;
+        let mut chain = chain.clone();
+        chain.push(atom);
+        let mut goals = goals.clone();
+        goals.extend(item.children.iter().map(|child| (child, chain.clone())));
+        taken.push(place);
+        if let Some(label) = &item.spec.label {
+            labels.push((label, atom));
         }
-        if !match_env(&item.children, molecule, topo, cand, Some(parent)) {
-            continue;
-        }
-        used[slot] = true;
-        if assign_items(items, at + 1, candidates, used, molecule, topo, parent) {
+        if satisfy(goals, taken, labels, rule, molecule, topo) {
             return true;
         }
-        used[slot] = false;
+        taken.pop();
+        if item.spec.label.is_some() {
+            labels.pop();
+        }
     }
     false
 }
@@ -324,9 +329,7 @@ fn parse_def(text: &str) -> Vec<Rule> {
                 wildatoms.insert(name, alts);
             }
             Some(&"ATD") => {
-                // The `&` terminator is not a field. The two rules that carry a chain constraint
-                // have no `&` at all, and their trailing `a1:a2:any` is read but not enforced —
-                // see the module documentation.
+                // The `&` terminator is not a field.
                 if tokens.last() == Some(&"&") {
                     tokens.pop();
                 }
@@ -358,7 +361,18 @@ fn parse_rule(tokens: &[&str], wildatoms: &HashMap<String, Vec<Alt>>) -> Option<
         env: field(8)
             .map(|t| parse_env(t, wildatoms))
             .unwrap_or_default(),
+        bonded: field(9).map(parse_bonded).unwrap_or_default(),
     })
+}
+
+/// `a1:a2:any`: the labels, and the kind of bond between them. `any` is the only one in the file.
+fn parse_bonded(text: &str) -> Vec<(String, String)> {
+    text.split(',')
+        .filter_map(|pair| {
+            let mut parts = pair.split(':');
+            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+        })
+        .collect()
 }
 
 /// `[AR1.AR2]`, `[sb,db]`, `[2sb]`, `[db']` — with or without the brackets.
@@ -381,7 +395,7 @@ fn parse_prop(text: &str) -> Option<Prop> {
     // An optional leading repeat count, as in `2sb`.
     let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
     let rest = &text[digits.len()..];
-    let count = digits.parse::<usize>().unwrap_or(1);
+    let count = digits.parse::<usize>().ok();
 
     // Trailing `'` (forms this bond with the predecessor) or `''` (does not).
     let primes = rest.chars().rev().take_while(|c| *c == '\'').count();
@@ -506,10 +520,9 @@ fn parse_env_item(text: &str, wildatoms: &HashMap<String, Vec<Alt>>) -> Option<E
 
 /// `C3[RG]`, `XA1`, `N2[db']`, `XX[AR1.AR2]<a1>`, `*`.
 fn parse_spec(text: &str, wildatoms: &HashMap<String, Vec<Alt>>) -> Option<Spec> {
-    // The chain label is parsed and discarded; see the module documentation on `a1:a2:any`.
-    let text = match text.find('<') {
-        Some(i) => &text[..i],
-        None => text,
+    let (text, label) = match text.split_once('<') {
+        Some((text, label)) => (text, Some(label.trim_end_matches('>').to_string())),
+        None => (text, None),
     };
     let (head, props) = match text.find('[') {
         Some(i) => (&text[..i], parse_props(&text[i..])),
@@ -520,11 +533,13 @@ fn parse_spec(text: &str, wildatoms: &HashMap<String, Vec<Alt>>) -> Option<Spec>
         return Some(Spec {
             alts: Vec::new(),
             props,
+            label,
         });
     }
     Some(Spec {
         alts: parse_alt(head, wildatoms)?,
         props,
+        label,
     })
 }
 
@@ -643,7 +658,7 @@ mod tests {
             } => {
                 assert_eq!(kind, BondKind::Db);
                 assert_eq!(predecessor, Some(true));
-                assert_eq!(count, 1);
+                assert_eq!(count, None);
             }
             other => panic!("expected a bond property, got {other:?}"),
         }
@@ -655,7 +670,7 @@ mod tests {
         match expr.0[0][0] {
             Prop::Bond { kind, count, .. } => {
                 assert_eq!(kind, BondKind::Sb);
-                assert_eq!(count, 2);
+                assert_eq!(count, Some(2));
             }
             other => panic!("expected a bond property, got {other:?}"),
         }

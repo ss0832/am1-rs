@@ -12,7 +12,7 @@ use crate::dual::{Dual, Scalar};
 use crate::error::Result;
 use crate::math::Vec3;
 use crate::neighbors::NeighborList;
-use crate::params::{Am1Element, Am1Parameters};
+use crate::params::{Am1Element, Am1Parameters, CoreTerm};
 use crate::system::Molecule;
 
 pub fn core_core_energy(molecule: &Molecule, params: &Am1Parameters) -> Result<f64> {
@@ -153,6 +153,13 @@ pub fn pair_core_energy_scalar<S: Scalar>(
     let gam = (r * r + rho * rho).sqrt().recip() * AM1_EV;
     let zz = ei.core_charge * ej.core_charge; // f64
 
+    // A few pairs have a fitted term of their own, stored on either element.
+    if let Some(CoreTerm::Exponential { alpha, x }) =
+        ei.term_beside(zj).or_else(|| ej.term_beside(zi))
+    {
+        return gam * ((s * (-alpha)).exp() * (2.0 * x) + 1.0) * zz;
+    }
+
     let i_special = matches!(zi, 7 | 8) && zj == 1;
     let j_special = matches!(zj, 7 | 8) && zi == 1;
     let fi = exp_term_scalar(ei.alpha, s, i_special);
@@ -161,7 +168,7 @@ pub fn pair_core_energy_scalar<S: Scalar>(
     // Z_A Z_B γ (1 + f_A + f_B).
     let term1 = gam * (fi + fj + 1.0) * zz;
     // AM1 Gaussian corrections: Z_A Z_B G / s.
-    let gsum = gaussians_scalar(&ei.gauss, s) + gaussians_scalar(&ej.gauss, s);
+    let gsum = gaussians_scalar(ei.gauss_beside(zj), s) + gaussians_scalar(ej.gauss_beside(zi), s);
     let term2 = gsum * zz / s;
     term1 + term2
 }

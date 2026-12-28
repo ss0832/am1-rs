@@ -26,7 +26,7 @@ use am1_rs::bcc::{bcc_table, BccResult};
 use am1_rs::topology::{BondOrder, Topology};
 use am1_rs::{am1_bcc_charges, Am1Options, Am1Parameters, Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn mol(atoms: &[(u8, [f64; 3])]) -> Molecule {
     Molecule::new(
@@ -164,7 +164,7 @@ fn codes_used(m: &Molecule) -> HashSet<u32> {
             BondOrder::Double => 2,
             BondOrder::Triple => 3,
             BondOrder::Aromatic => {
-                if !topo.kekule_unique {
+                if !topo.kekule_resolved[k] {
                     10
                 } else if topo.kekule_double[k] {
                     8
@@ -172,7 +172,8 @@ fn codes_used(m: &Molecule) -> HashSet<u32> {
                     7
                 }
             }
-            BondOrder::Delocalized => 9, // 6 for the nitrogen centres; not needed by these cases
+            BondOrder::Delocalized => 9,
+            BondOrder::Conjugated => 6,
         };
         // The same fallback chain the pipeline uses, so this reports the code that was actually
         // applied rather than the one that was first considered.

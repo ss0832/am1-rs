@@ -249,7 +249,7 @@ def test_phonons_carries_the_bands_and_the_sum_rule() -> None:
     } <= _keys(r)
     assert len(r["frequencies_cm"]) == 2
     # Imposing the rule is supposed to make it hold.
-    assert r["acoustic_sum_rule_error"] <= r["acoustic_sum_rule_error_before"]
+    assert r["acoustic_sum_rule_error"] < 1e-12
 
 
 def test_molden_writes_a_gaussian_basis_by_default() -> None:

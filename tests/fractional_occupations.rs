@@ -30,7 +30,7 @@ use am1_rs::pbc::kpoints::KPoint;
 use am1_rs::pbc::{pbc_hessian, KMesh, PbcOptions, INTEGER_OCCUPATION_TOL};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A chain of H₂ units: a wide gap, and cheap.
 fn h2_chain(bond_ang: f64, spacing_ang: f64) -> Molecule {
@@ -230,72 +230,21 @@ fn zincblende(za: u8, zb: u8, a_ang: f64) -> Molecule {
     )
 }
 
-/// **The workflow question**, measured rather than argued: `docs/pbc.md` tells a user to reach a
-/// converged ground state on a dense inorganic solid with smearing — cubic BN at `kT = 0.3 eV`,
-/// zincblende AlP at 0.2. If the refusal introduced in 0.2.3 turned those into errors it would
-/// have broken the advice, so this prints what they actually reach.
-///
-/// Measured:
-///
-/// ```text
-/// cubic BN,       4x4x4, kT = 0.3   accepted
-/// cubic BN,       6x6x6, kT = 0     accepted
-/// zincblende AlP, 6x6x6, kT = 0     accepted        <- the mesh the reported frequencies use
-/// zincblende AlP, 4x4x4, kT = 0.2   REFUSED, 1.794e-6
-/// zincblende AlP, 6x6x6, kT = 0.2   REFUSED, 1.957e-6
-/// ```
-///
-/// So the documented advice survives: BN's whole point is that smearing is what converges it, and
-/// it is accepted at the width the docs name. **AlP under smearing is not**, and marginally —
-/// `2e-6` of an electron. That is not a near miss to be tuned away: at `2e-6` the classifier puts
-/// that band in neither the occupied nor the virtual set, so the CPHF response omits an entire
-/// band. Refusing turns a silent 100 % error on one band into a message. The remedy is the one
-/// `docs/pbc.md` already gives for AlP — 6×6×6 with no smearing, which is accepted here.
+/// What is refused is a fractional occupation, not smearing: cubic BN smeared at 0.2 eV has a gap wide
+/// enough to stay filled, zincblende AlP at 0.2 eV does not, and is accepted without smearing.
 #[test]
-#[ignore = "measurement, not an assertion"]
-fn the_smeared_inorganic_workflows_still_pass() {
-    for (label, mol, mesh, kt) in [
-        ("cubic BN, 4x4x4", zincblende(5, 7, 3.615), [4, 4, 4], 0.3),
-        (
-            "cubic BN, 6x6x6, no smearing",
-            zincblende(5, 7, 3.615),
-            [6, 6, 6],
-            0.0,
-        ),
-        (
-            "zincblende AlP, 4x4x4",
-            zincblende(13, 15, 5.4635),
-            [4, 4, 4],
-            0.2,
-        ),
-        // The mesh `docs/pbc.md` actually recommends for AlP, and the one its reported
-        // frequencies come from.
-        (
-            "zincblende AlP, 6x6x6",
-            zincblende(13, 15, 5.4635),
-            [6, 6, 6],
-            0.0,
-        ),
-        (
-            "zincblende AlP, 6x6x6, kT=0.2",
-            zincblende(13, 15, 5.4635),
-            [6, 6, 6],
-            0.2,
-        ),
-    ] {
-        let opts = pbc_options(mesh, kt);
-        let params = Am1Parameters::standard().unwrap();
-        match pbc_hessian(&mol, &params, &opts) {
-            Ok(_) => println!("{label:32} kT={kt} -> accepted"),
-            Err(Am1Error::FractionalOccupation {
-                occupation, full, ..
-            }) => println!(
-                "{label:32} kT={kt} -> REFUSED, worst fractional {:.3e}",
-                occupation.min(full - occupation)
-            ),
-            Err(e) => println!("{label:32} kT={kt} -> other failure: {e}"),
-        }
-    }
+fn smearing_a_wide_gap_is_accepted_and_a_narrow_one_refused() {
+    let params = Am1Parameters::standard().unwrap();
+    let mesh = [3, 3, 3];
+    let run = |mol: &Molecule, kt: f64| pbc_hessian(mol, &params, &pbc_options(mesh, kt));
+    run(&zincblende(5, 7, 3.615), 0.2).unwrap();
+    let alp = zincblende(13, 15, 5.4635);
+    run(&alp, 0.0).unwrap();
+    let refused = run(&alp, 0.2);
+    assert!(
+        matches!(refused, Err(Am1Error::FractionalOccupation { .. })),
+        "{refused:?}"
+    );
 }
 
 /// Not an assertion — a measurement, printed with `--nocapture`, of where the cut actually bites.

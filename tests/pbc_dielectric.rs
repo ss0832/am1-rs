@@ -30,7 +30,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{dielectric_origin_sensitivity, dielectric_tensor, KMesh, KPoint, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// One water molecule per cubic cell — fully periodic, so `Ω` is a volume.
 fn water_crystal(a_ang: f64) -> Molecule {
@@ -386,7 +386,10 @@ fn the_polarizability_is_available_in_reduced_dimensionality() {
 
     for (name, molecule, periodic) in [("chain", hf_chain(4.0), 1usize), ("slab", hf_slab(4.0), 2)]
     {
-        let o = low_dim_options(periodic);
+        let o = PbcOptions {
+            cphf_tol: 1.0e-11,
+            ..low_dim_options(periodic)
+        };
         let alpha = polarizability(&molecule, &params, &o).unwrap();
         eprintln!(
             "    {name}: alpha diagonal = ({:.4}, {:.4}, {:.4}) Bohr^3",
@@ -401,7 +404,7 @@ fn the_polarizability_is_available_in_reduced_dimensionality() {
             for b in 0..3 {
                 assert!(
                     (alpha[a][b] - alpha[b][a]).abs() < 1.0e-9 * alpha[a][a].abs().max(1.0),
-                    "{name}: alpha is not symmetric at ({a},{b})"
+                    "{name}: alpha is not symmetric at ({a},{b}): {alpha:?}"
                 );
             }
         }

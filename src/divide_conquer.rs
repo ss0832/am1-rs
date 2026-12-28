@@ -58,7 +58,7 @@ use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
 use crate::neighbors::NeighborList;
 use crate::params::Am1Parameters;
-use crate::scf::{Am1Options, ScfReference};
+use crate::scf::{count_electrons, Am1Options, ElectronCount, ScfReference};
 use crate::system::Molecule;
 
 /// Controls for the divide-and-conquer SCF.
@@ -70,7 +70,12 @@ pub struct DcOptions {
     /// Buffer radius in **Bohr**: an atom joins a subsystem when it lies within this distance
     /// of any of that subsystem's core atoms. This is the method's one physical parameter — it
     /// is the distance beyond which the density matrix is taken to vanish — and increasing it
-    /// must drive the answer monotonically towards the full SCF.
+    /// drives the answer towards the full SCF, though not monotonically.
+    ///
+    /// The energy steps when an atom crosses this distance, or when the partition changes, by an
+    /// amount the buffer controls: 1e-2 eV at 8 Bohr and 5e-4 eV at 11 along a stretch of
+    /// dodecane. [`optimize_divide_conquer`] holds both fixed while the atoms move; molecular
+    /// dynamics needs a buffer wide enough for the step not to matter.
     pub buffer_radius: f64,
     /// How subsystem levels are filled against the common chemical potential.
     ///
@@ -92,6 +97,59 @@ pub struct DcOptions {
     /// to grow with the system, so the linear scaling — and the accuracy — quietly stop being
     /// true. A warning is honest; silently returning a number is not.
     pub gap_warn_ev: f64,
+    /// Look for a lower state from several starting densities when the shell is open or the gap
+    /// is small, as the full SCF does (on by default). A radical with a degenerate frontier is
+    /// electronvolts too high without it.
+    pub search_states: bool,
+}
+
+impl DcOptions {
+    fn validate(&self) -> Result<()> {
+        let kt = match self.filling {
+            Filling::Aufbau => 0.0,
+            Filling::Fermi { kt } => kt,
+        };
+        let checks = [
+            (
+                self.core_size >= 1,
+                "core_size must be at least 1".to_string(),
+            ),
+            (
+                // Infinity is meaningful: every atom is in every buffer.
+                self.buffer_radius > 0.0,
+                format!("buffer_radius must be positive, got {}", self.buffer_radius),
+            ),
+            (
+                kt.is_finite() && kt >= 0.0,
+                format!("the smearing must be finite and not negative, got {kt}"),
+            ),
+            (self.max_scf >= 1, "max_scf must be at least 1".to_string()),
+            (
+                self.e_tol > 0.0
+                    && self.e_tol.is_finite()
+                    && self.p_tol > 0.0
+                    && self.p_tol.is_finite(),
+                format!(
+                    "e_tol and p_tol must be positive and finite, got {} and {}",
+                    self.e_tol, self.p_tol
+                ),
+            ),
+            (
+                self.mixing > 0.0 && self.mixing <= 1.0,
+                format!("mixing must be above 0 and at most 1, got {}", self.mixing),
+            ),
+            (
+                !self.gap_warn_ev.is_nan(),
+                "gap_warn_ev must be a number".to_string(),
+            ),
+        ];
+        match checks.into_iter().find(|(ok, _)| !ok) {
+            Some((_, what)) => Err(Am1Error::InvalidInput(format!(
+                "divide-and-conquer: {what}"
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Default for DcOptions {
@@ -114,6 +172,7 @@ impl Default for DcOptions {
             p_tol: 1.0e-6,
             mixing: 0.4,
             gap_warn_ev: 0.5,
+            search_states: true,
         }
     }
 }
@@ -139,7 +198,7 @@ impl Default for DcOptions {
 /// short-ranged — written down explicitly instead of left to emerge from the buffer's shape.
 /// Stating it explicitly is also what lets the exchange become exactly linear-scaling rather
 /// than approximately so.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Subsystem {
     /// Atoms owned by this subsystem, in global indexing. Disjoint across subsystems.
     pub core_atoms: Vec<usize>,
@@ -185,12 +244,19 @@ pub struct DcResult {
     /// `T·S` from the fractional occupations, eV.
     pub entropy_ev: f64,
     pub converged: bool,
+    /// Root-mean-square change of the density in the last pass.
+    pub residual: f64,
     pub iterations: usize,
     pub unrestricted: bool,
-    /// Smallest gap seen across the subsystems, eV, at the common chemical potential.
+    /// Smallest gap seen across the subsystems, eV, at the common chemical potential. Levels at
+    /// the edge of a buffer, which no core has a share in, do not count. Infinite when nothing
+    /// lies on one side of the chemical potential, as for a lone hydrogen atom.
     pub homo_lumo_gap_ev: f64,
-    /// Set when the gap fell below [`DcOptions::gap_warn_ev`]. See that field for why.
+    /// Set when the gap fell below [`DcOptions::gap_warn_ev`] (see that field for why), or when a
+    /// level at the chemical potential is partly occupied.
     pub small_gap_warning: Option<String>,
+    /// Set when a periodic cell carries a net charge: what that does to the energy.
+    pub charged_cell_warning: Option<String>,
 
     // ---- scaling counters. Deliberately counters and not timers: a wall clock in a test is a
     // flaky test, and the point of these is to state precisely which parts became linear.
@@ -246,6 +312,10 @@ impl DcResult {
 /// So each split is **proportional** instead: the group is divided into the number of parts it
 /// will eventually need, and cut so that each side receives its share. Every leaf then holds
 /// close to `core_size` atoms whatever the total is.
+///
+/// Atoms level with each other along the cut (a carbon and its hydrogen in a planar molecule) are
+/// told apart by their other coordinates and not by rounding noise, so that moving an atom by
+/// 1e-9 does not deal out the cores anew.
 pub fn partition_atoms(molecule: &Molecule, core_size: usize) -> Vec<Vec<usize>> {
     let core_size = core_size.max(1);
     let mut out = Vec::new();
@@ -275,15 +345,12 @@ fn bisect(molecule: &Molecule, mut idx: Vec<usize>, core_size: usize, out: &mut 
     // structural instead of a claim the reader has to check.
     let mut axis = 0usize;
     for a in 1..3 {
-        if hi[a] - lo[a] > hi[axis] - lo[axis] {
+        // By a margin, so that a square cluster does not choose by its rounding.
+        if hi[a] - lo[a] > hi[axis] - lo[axis] + LEVEL {
             axis = a;
         }
     }
-    let key = |i: usize| -> f64 {
-        let p = molecule.atoms[i].position;
-        [p.x, p.y, p.z][axis]
-    };
-    idx.sort_by(|&a, &b| key(a).total_cmp(&key(b)).then(a.cmp(&b)));
+    sort_along(molecule, &mut idx, &[axis, (axis + 1) % 3, (axis + 2) % 3]);
 
     // How many cores this group will become, and how many go to the left. Cutting at
     // `len * left_parts / parts` rather than at the midpoint is what keeps the leaves uniform
@@ -294,6 +361,28 @@ fn bisect(molecule: &Molecule, mut idx: Vec<usize>, core_size: usize, out: &mut 
     let right = idx.split_off(split_at);
     bisect(molecule, idx, core_size, out);
     bisect(molecule, right, core_size, out);
+}
+
+/// Coordinates closer than this (Bohr) count as equal when the atoms are dealt out.
+const LEVEL: f64 = 1.0e-3;
+
+/// Sort along `axes[0]`; runs of atoms level with each other are sorted along the next axis.
+fn sort_along(molecule: &Molecule, idx: &mut [usize], axes: &[usize]) {
+    let Some((&axis, rest)) = axes.split_first() else {
+        idx.sort_unstable();
+        return;
+    };
+    let key = |i: usize| molecule.atoms[i].position.get(axis);
+    idx.sort_by(|&a, &b| key(a).total_cmp(&key(b)).then(a.cmp(&b)));
+    let mut from = 0;
+    while from < idx.len() {
+        let mut to = from + 1;
+        while to < idx.len() && key(idx[to]) - key(idx[to - 1]) < LEVEL {
+            to += 1;
+        }
+        sort_along(molecule, &mut idx[from..to], rest);
+        from = to;
+    }
 }
 
 /// Build the subsystems: each core plus every atom within `buffer_radius` of one of its cores.
@@ -409,14 +498,35 @@ pub fn run_divide_conquer(
     options: &Am1Options,
     dc: &DcOptions,
 ) -> Result<DcResult> {
-    crate::linalg::enable_parallelism();
-    let _t = crate::timing::Timer::start("dc:total");
+    run_on_subsystems(molecule, params, options, dc, None)
+}
 
-    if dc.buffer_radius <= 0.0 {
-        return Err(Am1Error::InvalidInput(
-            "divide-and-conquer buffer_radius must be positive".into(),
-        ));
-    }
+/// The subsystems [`run_divide_conquer`] uses for this geometry.
+fn subsystems_of(
+    molecule: &Molecule,
+    params: &Am1Parameters,
+    options: &Am1Options,
+    dc: &DcOptions,
+) -> Result<Vec<Subsystem>> {
+    let molecule = &options.prepared(molecule)?.0;
+    let basis = Basis::build(molecule, params)?;
+    let _t = crate::timing::Timer::start("dc:subsystems");
+    let cores = partition_atoms(molecule, dc.core_size);
+    Ok(build_subsystems(molecule, &basis, &cores, dc.buffer_radius))
+}
+
+/// [`run_divide_conquer`], on subsystems settled beforehand when `fixed` is given.
+fn run_on_subsystems(
+    molecule: &Molecule,
+    params: &Am1Parameters,
+    options: &Am1Options,
+    dc: &DcOptions,
+    fixed: Option<&[Subsystem]>,
+) -> Result<DcResult> {
+    dc.validate()?;
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
+    crate::linalg::enable_parallelism();
     let nat = molecule.atoms.len();
     if nat == 0 {
         return Err(Am1Error::InvalidInput("empty molecule".into()));
@@ -430,65 +540,58 @@ pub fn run_divide_conquer(
         build_core_with_neighbors(molecule, &basis, params, &neighbors, options.core_build())?;
 
     drop(_tcore);
-    let cores = partition_atoms(molecule, dc.core_size);
-    let subsystems = {
-        let _t = crate::timing::Timer::start("dc:subsystems");
-        build_subsystems(molecule, &basis, &cores, dc.buffer_radius)
-    };
-
-    // Electron counts, exactly as the full SCF derives them, so a charged or open-shell system
-    // takes the same route here as there.
-    let mut n_elec = 0.0;
-    for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
-    }
-    n_elec -= options.charge;
-    let n_elec_int = n_elec.round() as i64;
-    if (n_elec - n_elec_int as f64).abs() > 1.0e-6 || n_elec_int < 0 {
-        return Err(Am1Error::InvalidInput(format!(
-            "invalid electron count {n_elec}"
-        )));
-    }
-    let n_unpaired = (options.multiplicity.max(1) - 1) as i64;
-    if (n_elec_int - n_unpaired) < 0 || (n_elec_int - n_unpaired) % 2 != 0 {
-        return Err(Am1Error::InvalidInput(format!(
-            "electron count {n_elec_int} is incompatible with multiplicity {} (need same parity)",
-            options.multiplicity
-        )));
-    }
-    let n_alpha = ((n_elec_int + n_unpaired) / 2) as f64;
-    let n_beta = ((n_elec_int - n_unpaired) / 2) as f64;
-    let closed_shell = (n_alpha - n_beta).abs() < 1.0e-12;
-    let unrestricted = match options.reference {
-        ScfReference::Auto => !closed_shell,
-        ScfReference::Unrestricted => true,
-        ScfReference::Restricted => {
-            if !closed_shell {
-                return Err(Am1Error::InvalidInput(format!(
-                    "restricted (RHF) reference requires a closed shell, but multiplicity {} \
-                     gives {n_alpha} α and {n_beta} β electrons; use the unrestricted (UHF) \
-                     reference for open-shell systems",
-                    options.multiplicity
-                )));
-            }
-            false
+    let built;
+    let subsystems = match fixed {
+        Some(s) => s,
+        None => {
+            built = subsystems_of(molecule, params, options, dc)?;
+            &built
         }
     };
 
-    let state = if unrestricted {
-        dc_loop_unrestricted(
-            molecule,
-            &basis,
-            params,
-            &core,
-            &subsystems,
-            n_alpha,
-            n_beta,
-            dc,
-        )?
-    } else {
-        dc_loop_restricted(molecule, &basis, params, &core, &subsystems, n_elec, dc)?
+    // The electrons are counted as the full SCF counts them, so a charged or open-shell system
+    // takes the same route here as there.
+    let ElectronCount {
+        charge,
+        multiplicity,
+        n_alpha,
+        n_beta,
+    } = count_electrons(
+        molecule,
+        params,
+        basis.nao,
+        options.charge,
+        options.multiplicity,
+    )?;
+    let unrestricted = match options.reference {
+        ScfReference::Auto => n_alpha != n_beta,
+        ScfReference::Unrestricted => true,
+        ScfReference::Restricted if n_alpha != n_beta => {
+            return Err(Am1Error::InvalidInput(format!(
+                "restricted (RHF) reference requires a closed shell, but multiplicity \
+                 {multiplicity} gives {n_alpha} alpha and {n_beta} beta electrons; use the unrestricted \
+                 (UHF) reference for open-shell systems"
+            )));
+        }
+        ScfReference::Restricted => false,
     };
+
+    let divided = Divided {
+        molecule,
+        basis: &basis,
+        params,
+        core: &core,
+        subsystems,
+        electrons: if unrestricted {
+            vec![n_alpha as f64, n_beta as f64]
+        } else {
+            vec![(n_alpha + n_beta) as f64]
+        },
+        capacity: if unrestricted { 1.0 } else { 2.0 },
+        dc,
+        pattern: retained_pattern(&basis, subsystems, basis.nao),
+    };
+    let state = divided.solve(options)?;
 
     let core_ev = crate::repulsion::core_core_energy_with_neighbors(molecule, params, &neighbors)?;
     // The external field's nuclear half, as `run_am1` does it. The electronic half is already in
@@ -518,9 +621,23 @@ pub fn run_divide_conquer(
         }
         charges[ia] = params.element(atom.z)?.core_charge - pop;
     }
+    let placed: f64 = charges.iter().sum();
+    if (placed - charge).abs().is_nan() || (placed - charge).abs() > 1.0e-6 * nat as f64 {
+        return Err(Am1Error::InvalidInput(format!(
+            "the subsystems hold a total charge of {placed} instead of {charge}"
+        )));
+    }
 
-    let small_gap_warning = (state.gap_ev < dc.gap_warn_ev).then(|| {
-        format!(
+    let small_gap_warning = if state.partial {
+        Some(
+            "a level at the chemical potential is partly occupied: the result describes an \
+             ensemble of states at the electronic temperature, not one state. A larger buffer \
+             does not change that; a lower smearing or another multiplicity may."
+                .to_string(),
+        )
+    } else {
+        (state.gap_ev < dc.gap_warn_ev).then(|| {
+            format!(
             "smallest subsystem gap is {:.3} eV, below the {:.3} eV threshold. Divide-and-conquer \
              assumes the density matrix decays with distance, which is a property of gapped \
              systems; in a small-gap or metallic system it decays algebraically, so the buffer \
@@ -528,7 +645,8 @@ pub fn run_divide_conquer(
              scaling holds. Check the result against a full SCF, or increase buffer_radius.",
             state.gap_ev, dc.gap_warn_ev
         )
-    });
+        })
+    };
 
     let diagonalization_work: f64 = subsystems
         .iter()
@@ -539,7 +657,7 @@ pub fn run_divide_conquer(
         .sum();
     let largest_subsystem_aos = subsystems.iter().map(|s| s.nao()).max().unwrap_or(0);
     let retained_density_blocks = count_retained_blocks(&basis, &state.density, nat);
-    let diis_pattern_elements = retained_pattern(&basis, &subsystems, basis.nao).len();
+    let diis_pattern_elements = divided.pattern.len();
     let dense_triangle_elements = basis.nao * (basis.nao + 1) / 2;
 
     // No `timing::report` here — see the note in `crate::timing` and in `run_am1`.
@@ -556,10 +674,14 @@ pub fn run_divide_conquer(
         fermi_energies_ev: state.fermi_energies,
         entropy_ev: state.entropy_ev,
         converged: state.converged,
+        residual: state.residual,
         iterations: state.iterations,
         unrestricted,
         homo_lumo_gap_ev: state.gap_ev,
         small_gap_warning,
+        charged_cell_warning: molecule.cell.and_then(|c| {
+            crate::pbc::scf::charged_cell_warning(options.charge, c.n_periodic(), options.ewald)
+        }),
         subsystems: subsystems.len(),
         largest_subsystem_aos,
         diagonalization_work,
@@ -571,14 +693,20 @@ pub fn run_divide_conquer(
     })
 }
 
+#[derive(Clone)]
 struct DcState {
+    /// One per channel: the total, or α and β.
+    channels: Vec<Matrix>,
     density: Matrix,
     spin_density: Option<Matrix>,
     electronic_ev: f64,
     fermi_energies: Vec<f64>,
     entropy_ev: f64,
     gap_ev: f64,
+    /// Whether a level that matters is neither full nor empty.
+    partial: bool,
     converged: bool,
+    residual: f64,
     iterations: usize,
     exchange_work: usize,
 }
@@ -655,31 +783,42 @@ fn common_fermi(
     Ok((out, occ.fermi_energy, occ.ts))
 }
 
-/// Smallest gap straddling `mu` across all subsystems.
+/// A level counts towards the gap once the ones up to it, counted from the chemical potential,
+/// have this much of themselves on the core.
+const CORE_SHARE: f64 = 0.05;
+
+/// Smallest gap straddling `mu` across all subsystems, as their cores see it.
+///
+/// Cutting a bond at the edge of a buffer leaves a level in the middle of the gap with next to
+/// nothing on the core, and it plays no part in the density; so levels enter by their core share.
 fn smallest_gap(solutions: &[SubSolution], mu: f64) -> f64 {
     let mut gap = f64::INFINITY;
     for sol in solutions {
-        let below = sol
-            .energies
-            .iter()
-            .copied()
-            .filter(|&e| e <= mu)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let above = sol
-            .energies
-            .iter()
-            .copied()
-            .filter(|&e| e > mu)
-            .fold(f64::INFINITY, f64::min);
-        if below.is_finite() && above.is_finite() {
+        let split = sol.energies.partition_point(|&e| e <= mu);
+        let first_real = |levels: &[usize]| {
+            let mut share = 0.0;
+            let found = levels.iter().find(|&&i| {
+                share += sol.projection[i];
+                share >= CORE_SHARE
+            });
+            found.map(|&i| sol.energies[i])
+        };
+        let below: Vec<usize> = (0..split).rev().collect();
+        let above: Vec<usize> = (split..sol.energies.len()).collect();
+        if let (Some(below), Some(above)) = (first_real(&below), first_real(&above)) {
             gap = gap.min(above - below);
         }
     }
-    if gap.is_finite() {
-        gap
-    } else {
-        0.0
-    }
+    gap
+}
+
+/// Whether some level holds a share of the core and is neither full nor empty.
+fn partly_filled(solutions: &[SubSolution], fractions: &[Vec<f64>]) -> bool {
+    solutions.iter().zip(fractions).any(|(sol, frac)| {
+        frac.iter()
+            .zip(&sol.projection)
+            .any(|(f, share)| f.min(1.0 - f) * share > 0.5 * CORE_SHARE)
+    })
 }
 
 /// Assemble the global density from the subsystem solutions and the Yang weights.
@@ -823,6 +962,10 @@ struct DensityDiis {
     /// matrix every iteration was the largest single cost in a large run — see `push`.
     dots: Vec<Vec<f64>>,
     nao: usize,
+    /// Channels stored one after another in each entry. They share one set of coefficients: the
+    /// two spins of an unrestricted run are one problem, and extrapolating them apart lets them
+    /// chase each other.
+    channels: usize,
     max: usize,
 }
 
@@ -867,21 +1010,24 @@ impl DensityDiis {
     /// sorted, so this still walks `m` forwards, but it touches only the elements that can be
     /// nonzero. That is the whole saving — a tenth of the memory traffic at 1029 atoms, and a
     /// falling fraction as the system grows.
-    fn gather(&self, m: &Matrix) -> Vec<f64> {
-        debug_assert_eq!(m.rows, self.nao);
-        debug_assert_eq!(m.cols, self.nao, "the density is square");
-        let src = m.as_slice();
-        self.pattern.iter().map(|&k| src[k]).collect()
+    fn gather(&self, ms: &[Matrix]) -> Vec<f64> {
+        ms.iter()
+            .flat_map(|m| {
+                debug_assert_eq!((m.rows, m.cols), (self.nao, self.nao));
+                let src = m.as_slice();
+                self.pattern.iter().map(|&k| src[k])
+            })
+            .collect()
     }
 
-    fn new(max: usize, nao: usize, pattern: Vec<usize>) -> Self {
+    fn new(max: usize, nao: usize, pattern: Vec<usize>, channels: usize) -> Self {
         // Two arrays (input and residual) per history entry.
-        let per_entry = 2 * pattern.len().max(1) * std::mem::size_of::<f64>();
+        let per_entry = 2 * channels * pattern.len().max(1) * std::mem::size_of::<f64>();
         let affordable = (DIIS_MEMORY_BUDGET / per_entry.max(1)).max(2);
-        let multiplicity = pattern
+        let weights = pattern
             .iter()
-            .map(|&k| if k / nao == k % nao { 1.0 } else { 2.0 })
-            .collect();
+            .map(|&k| if k / nao == k % nao { 1.0 } else { 2.0 });
+        let multiplicity = (0..channels).flat_map(|_| weights.clone()).collect();
         Self {
             inputs: Vec::new(),
             residuals: Vec::new(),
@@ -889,12 +1035,16 @@ impl DensityDiis {
             pattern,
             multiplicity,
             nao,
+            channels,
             max: max.min(affordable),
         }
     }
 
-    fn push(&mut self, input: &Matrix, residual: &Matrix) {
-        let (i_packed, r_packed) = (self.gather(input), self.gather(residual));
+    fn push(&mut self, input: &[Matrix], output: &[Matrix]) {
+        let (i_packed, mut r_packed) = (self.gather(input), self.gather(output));
+        for (r, i) in r_packed.iter_mut().zip(&i_packed) {
+            *r -= i;
+        }
         self.inputs.push(i_packed);
         self.residuals.push(r_packed);
 
@@ -947,7 +1097,7 @@ impl DensityDiis {
             .sum()
     }
 
-    fn extrapolate(&self) -> Option<Matrix> {
+    fn extrapolate(&self) -> Option<Vec<Matrix>> {
         let n = self.inputs.len();
         if n < 2 {
             return None;
@@ -997,24 +1147,25 @@ impl DensityDiis {
         // Everything outside the pattern stays zero, which is not an approximation: the
         // divide-and-conquer density is identically zero there at every iteration, so any linear
         // combination of history entries is too.
-        let mut packed = vec![0.0; self.pattern.len()];
+        let mut packed = vec![0.0; self.channels * self.pattern.len()];
         for (i, c) in coeff.iter().take(n).enumerate() {
             let (src, res) = (&self.inputs[i], &self.residuals[i]);
             for ((p, s), r) in packed.iter_mut().zip(src).zip(res) {
                 *p += c * (s + r);
             }
         }
-        let mut out = Matrix::zeros(self.nao, self.nao);
         let nao = self.nao;
-        {
+        let scatter = |packed: &[f64]| {
+            let mut out = Matrix::zeros(nao, nao);
             let dst = out.as_mut_slice();
-            for (&k, v) in self.pattern.iter().zip(&packed) {
+            for (&k, v) in self.pattern.iter().zip(packed) {
                 let (row, col) = (k / nao, k % nao);
                 dst[k] = *v;
                 dst[col * nao + row] = *v;
             }
-        }
-        Some(out)
+            out
+        };
+        Some(packed.chunks(self.pattern.len()).map(scatter).collect())
     }
 }
 
@@ -1029,260 +1180,416 @@ fn rms_diff(a: &Matrix, b: &Matrix) -> f64 {
         .sqrt()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dc_loop_restricted(
-    molecule: &Molecule,
-    basis: &Basis,
-    params: &Am1Parameters,
-    core: &CoreHamiltonian,
-    subsystems: &[Subsystem],
-    n_elec: f64,
-    dc: &DcOptions,
-) -> Result<DcState> {
-    let nao = basis.nao;
-    let mut density = initial_density(molecule, basis, params, subsystems, dc)?;
-    let mut diis = DensityDiis::new(8, nao, retained_pattern(basis, subsystems, nao));
-    let mut e_old = 0.0;
-    let mut converged = false;
-    let mut iterations = 0;
-    let mut fermi = 0.0;
-    let mut entropy = 0.0;
-    let mut gap = 0.0;
+/// States closer than this (eV) are the same one found again.
+const SAME_STATE: f64 = 1.0e-4;
+/// Starts from scrambled densities.
+const SCRAMBLED_STARTS: u64 = 2;
+/// Electron moves tried in each channel: from the two highest occupied to the two lowest empty
+/// levels.
+const MOVES: usize = 4;
+const MAX_MOVED_STARTS: usize = 24;
+/// Up to this many orbitals the full SCF is asked for the state.
+const SMALL_SYSTEM: usize = 160;
 
-    for iter in 0..dc.max_scf {
-        iterations = iter + 1;
-        let f = {
-            let _t = crate::timing::Timer::start("dc:fock");
-            crate::fock::build_fock(molecule, basis, params, core, &density)?
-        };
-        let e_elec = {
-            let _t = crate::timing::Timer::start("dc:energy");
-            0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f))
-        };
-
-        let solutions = solve_subsystems(&f, subsystems)?;
-        let (fractions, mu, ts) = {
-            let _t = crate::timing::Timer::start("dc:fermi");
-            common_fermi(&solutions, 2.0, n_elec, dc.filling)?
-        };
-        let p_out = assemble_density(nao, basis, subsystems, &solutions, &fractions, 2.0);
-
-        fermi = mu;
-        entropy = ts;
-        gap = smallest_gap(&solutions, mu);
-
-        let dp = rms_diff(&p_out, &density);
-        let de = (e_elec - e_old).abs();
-        e_old = e_elec;
-        if iter > 0 && de < dc.e_tol && dp < dc.p_tol {
-            density = p_out;
-            converged = true;
-            break;
-        }
-
-        // Timed as one block: every step from here to the next density is a pass over an
-        // `nao × nao` matrix, and they are only worth separating if the block itself is large.
-        let _t = crate::timing::Timer::start("dc:diis");
-        let mut residual = p_out.clone();
-        for (r, d) in residual.as_mut_slice().iter_mut().zip(density.as_slice()) {
-            *r -= d;
-        }
-        diis.push(&density, &residual);
-        density = match diis.extrapolate() {
-            Some(next) => next,
-            None => {
-                let mut mixed = density.clone();
-                for (m, o) in mixed.as_mut_slice().iter_mut().zip(p_out.as_slice()) {
-                    *m += dc.mixing * (o - *m);
-                }
-                mixed
-            }
-        };
-    }
-
-    let f_final = {
-        let _t = crate::timing::Timer::start("dc:fock");
-        crate::fock::build_fock(molecule, basis, params, core, &density)?
-    };
-    let electronic_ev = {
-        let _t = crate::timing::Timer::start("dc:energy");
-        0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f_final))
-            + crate::fock::long_range_energy_term(molecule, basis, params, core, &density)?
-    };
-    let mut half = density.clone();
-    for v in half.as_mut_slice() {
-        *v *= 0.5;
-    }
-    let exchange_work = count_exchange_work(core, basis, &half);
-
-    Ok(DcState {
-        density,
-        spin_density: None,
-        electronic_ev,
-        fermi_energies: vec![fermi],
-        entropy_ev: entropy,
-        gap_ev: gap,
-        converged,
-        iterations,
-        exchange_work,
-    })
+/// The divide-and-conquer problem: everything that does not change from pass to pass.
+struct Divided<'a> {
+    molecule: &'a Molecule,
+    basis: &'a Basis,
+    params: &'a Am1Parameters,
+    core: &'a CoreHamiltonian,
+    subsystems: &'a [Subsystem],
+    /// Electrons per channel: the total, or α and β.
+    electrons: Vec<f64>,
+    /// Electrons one level holds.
+    capacity: f64,
+    dc: &'a DcOptions,
+    pattern: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dc_loop_unrestricted(
-    molecule: &Molecule,
-    basis: &Basis,
-    params: &Am1Parameters,
-    core: &CoreHamiltonian,
-    subsystems: &[Subsystem],
-    n_alpha: f64,
-    n_beta: f64,
-    dc: &DcOptions,
-) -> Result<DcState> {
-    let nao = basis.nao;
-    let total = initial_density(molecule, basis, params, subsystems, dc)?;
-    // Split the SAD guess *in proportion to the α/β electron counts*, exactly as the full
-    // unrestricted SCF does. The proportion matters twice over: it is what breaks spin symmetry
-    // for an open shell, and — because the two fractions sum to one — it keeps the initial total
-    // density holding the right number of electrons. A guess that does not is not merely
-    // inelegant; it starts the iteration in a different basin, and unrestricted Hartree–Fock
-    // has more than one solution to be caught by.
-    let n_tot = (n_alpha + n_beta).max(1.0);
-    let mut pa = total.clone();
-    let mut pb = total;
-    for v in pa.as_mut_slice() {
-        *v *= n_alpha / n_tot;
-    }
-    for v in pb.as_mut_slice() {
-        *v *= n_beta / n_tot;
-    }
+/// How a run mixes its densities.
+#[derive(Clone, Copy, PartialEq)]
+enum Mixing {
+    /// DIIS, with linear mixing until it has a history.
+    Diis,
+    /// Linear mixing alone, for what DIIS does not settle.
+    Damped(f64),
+}
 
-    let pattern = retained_pattern(basis, subsystems, nao);
-    let mut diis_a = DensityDiis::new(8, nao, pattern.clone());
-    let mut diis_b = DensityDiis::new(8, nao, pattern);
-    let mut e_old = 0.0;
-    let mut converged = false;
-    let mut iterations = 0;
-    let mut fermi = vec![0.0, 0.0];
-    let mut entropy = 0.0;
-    let mut gap = 0.0;
-
-    for iter in 0..dc.max_scf {
-        iterations = iter + 1;
-        let mut p_tot = pa.clone();
-        for (t, b) in p_tot.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-            *t += b;
-        }
-        let fa = crate::fock::build_fock_spin(molecule, basis, params, core, &p_tot, &pa)?;
-        let fb = crate::fock::build_fock_spin(molecule, basis, params, core, &p_tot, &pb)?;
-        let e_elec = 0.5
-            * (p_tot.frobenius_dot(&core.h_core) + pa.frobenius_dot(&fa) + pb.frobenius_dot(&fb));
-
-        // Each channel gets its own chemical potential, because the multiplicity fixes each
-        // channel's electron count separately. One shared level would let the two exchange
-        // electrons and the multiplicity would drift away from what was asked for.
-        let sol_a = solve_subsystems(&fa, subsystems)?;
-        let sol_b = solve_subsystems(&fb, subsystems)?;
-        let (frac_a, mu_a, ts_a) = common_fermi(&sol_a, 1.0, n_alpha, dc.filling)?;
-        let (frac_b, mu_b, ts_b) = common_fermi(&sol_b, 1.0, n_beta, dc.filling)?;
-        let pa_out = assemble_density(nao, basis, subsystems, &sol_a, &frac_a, 1.0);
-        let pb_out = assemble_density(nao, basis, subsystems, &sol_b, &frac_b, 1.0);
-
-        fermi = vec![mu_a, mu_b];
-        entropy = ts_a + ts_b;
-        gap = smallest_gap(&sol_a, mu_a).min(smallest_gap(&sol_b, mu_b));
-
-        let dp = rms_diff(&pa_out, &pa).max(rms_diff(&pb_out, &pb));
-        let de = (e_elec - e_old).abs();
-        e_old = e_elec;
-        if iter > 0 && de < dc.e_tol && dp < dc.p_tol {
-            pa = pa_out;
-            pb = pb_out;
-            converged = true;
-            break;
-        }
-
-        for (p, p_out, diis) in [
-            (&mut pa, &pa_out, &mut diis_a),
-            (&mut pb, &pb_out, &mut diis_b),
-        ] {
-            let mut residual = p_out.clone();
-            for (r, d) in residual.as_mut_slice().iter_mut().zip(p.as_slice()) {
-                *r -= d;
+impl Divided<'_> {
+    /// Find a self-consistent density.
+    ///
+    /// The same search as the full SCF makes, for the same reason: an open shell, or a small gap,
+    /// has more than one solution, and the symmetric atomic guess leads to the one with the
+    /// degenerate levels shared out, which is electronvolts too high.
+    ///
+    /// When every subsystem holds the whole system the full SCF has already solved the problem, so
+    /// its state is where this starts. So it is for a small system with several solutions, where the
+    /// full SCF costs little and searches more thoroughly than this can afford to.
+    fn solve(&self, options: &Am1Options) -> Result<DcState> {
+        let guess = self.guess()?;
+        // A handful of iterations is a caller asking what a handful of iterations gives.
+        let patient = self.dc.max_scf >= 25;
+        if patient && self.is_whole() {
+            if let Some(found) = self.full_scf_state(options)? {
+                return Ok(found);
             }
-            diis.push(p, &residual);
-            *p = match diis.extrapolate() {
-                Some(next) => next,
-                None => {
-                    let mut mixed = p.clone();
-                    for (m, o) in mixed.as_mut_slice().iter_mut().zip(p_out.as_slice()) {
-                        *m += dc.mixing * (o - *m);
-                    }
-                    mixed
-                }
+        }
+        let mut best = self.settle(guess.clone(), patient)?;
+        let open = self.electrons.len() == 2 && self.electrons[0] != self.electrons[1];
+        let ambiguous =
+            open || !best.converged || best.partial || best.gap_ev < crate::scf_engine::SEARCH_GAP;
+        if !(self.dc.search_states && patient && ambiguous) {
+            return Ok(best);
+        }
+        if self.basis.nao <= SMALL_SYSTEM && !self.is_whole() {
+            if let Some(found) = self.full_scf_state(options)? {
+                return Ok(found);
+            }
+        }
+        // From here on a start that does not settle by itself is given up, unless nothing has yet.
+        let lower = |s: &DcState, best: &DcState| {
+            s.converged && (!best.converged || s.free_energy() < best.free_energy() - SAME_STATE)
+        };
+        for seed in 0..SCRAMBLED_STARTS {
+            let start = if seed % 2 == 0 {
+                self.scrambled(&guess, seed, 1.0)
+            } else {
+                self.scrambled(&best.channels, seed, 0.3)
             };
+            let next = self.settle(start, !best.converged)?;
+            if lower(&next, &best) {
+                best = next;
+            }
         }
+        // Levels shared out by the smearing are often a state in which nothing has decided between
+        // them. So decide first, and smear afterwards.
+        if self.dc.filling != Filling::Aufbau && (best.partial || !best.converged) {
+            let sharp = DcOptions {
+                filling: Filling::Aufbau,
+                ..self.dc.clone()
+            };
+            for seed in 0..SCRAMBLED_STARTS {
+                let sharp = Divided {
+                    dc: &sharp,
+                    pattern: self.pattern.clone(),
+                    electrons: self.electrons.clone(),
+                    ..*self
+                };
+                let decided =
+                    sharp.settle(self.scrambled(&best.channels, seed, 1.0), !best.converged)?;
+                let next = self.settle(decided.channels, !best.converged)?;
+                if lower(&next, &best) {
+                    best = next;
+                }
+            }
+        }
+        // Then one electron moved at a time, until that leads no lower.
+        let (mut k, mut starts) = (0, 0);
+        while k < MOVES * self.electrons.len() && starts < MAX_MOVED_STARTS && best.converged {
+            let (channel, step) = (k % self.electrons.len(), k / self.electrons.len());
+            k += 1;
+            if let Some(start) = self.excited(&best, channel, [step / 2, step % 2])? {
+                starts += 1;
+                let next = self.settle(start, !best.converged)?;
+                if lower(&next, &best) {
+                    (best, k) = (next, 0);
+                }
+            }
+        }
+        Ok(best)
     }
 
-    let mut p_tot = pa.clone();
-    for (t, b) in p_tot.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-        *t += b;
+    /// The densities of `s` with an electron of `channel` moved from the occupied level `from` to
+    /// the empty level `to`, both counted from the gap and over all subsystems. `None` if there is
+    /// no such level.
+    fn excited(
+        &self,
+        s: &DcState,
+        channel: usize,
+        [from, to]: [usize; 2],
+    ) -> Result<Option<Vec<Matrix>>> {
+        let nao = self.basis.nao;
+        let fock = self.fock(&s.channels)?;
+        let solutions = solve_subsystems(&fock[channel], self.subsystems)?;
+        let mu = s.fermi_energies[channel];
+        // A level shows up in every subsystem that it reaches; the one that owns it counts.
+        let mut levels: Vec<(f64, usize, usize)> = Vec::new();
+        for (a, sol) in solutions.iter().enumerate() {
+            for (i, &e) in sol.energies.iter().enumerate() {
+                if sol.projection[i] > 0.4 {
+                    levels.push((e, a, i));
+                }
+            }
+        }
+        levels.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let split = levels.partition_point(|l| l.0 <= mu);
+        let (Some(from), Some(to)) = (
+            split.checked_sub(from + 1).map(|k| levels[k]),
+            levels.get(split + to).copied(),
+        ) else {
+            return Ok(None);
+        };
+        let mut orbitals = [vec![0.0; nao], vec![0.0; nao]];
+        for (full, (_, a, i)) in orbitals.iter_mut().zip([from, to]) {
+            for (row, &mu) in self.subsystems[a].aos.iter().enumerate() {
+                full[mu] = solutions[a].coeff[(row, i)];
+            }
+        }
+        let mut out = s.channels.clone();
+        for &k in &self.pattern {
+            let (i, j) = (k / nao, k % nao);
+            let change = orbitals[1][i] * orbitals[1][j] - orbitals[0][i] * orbitals[0][j];
+            let new = out[channel][(i, j)] + self.capacity * change;
+            out[channel][(i, j)] = new;
+            out[channel][(j, i)] = new;
+        }
+        Ok(Some(out))
     }
-    let fa = crate::fock::build_fock_spin(molecule, basis, params, core, &p_tot, &pa)?;
-    let fb = crate::fock::build_fock_spin(molecule, basis, params, core, &p_tot, &pb)?;
-    let electronic_ev = 0.5
-        * (p_tot.frobenius_dot(&core.h_core) + pa.frobenius_dot(&fa) + pb.frobenius_dot(&fb))
-        + crate::fock::long_range_energy_term(molecule, basis, params, core, &p_tot)?;
 
-    let mut spin = pa.clone();
-    for (s, b) in spin.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-        *s -= b;
+    /// The state that the one of the full SCF leads to.
+    fn full_scf_state(&self, options: &Am1Options) -> Result<Option<DcState>> {
+        let controls = Am1Options {
+            max_scf: options.max_scf.max(self.dc.max_scf),
+            ..options.clone()
+        };
+        let occupied = self
+            .electrons
+            .iter()
+            .map(|n| (n / self.capacity).round() as usize);
+        let full = crate::scf::ground_state(
+            self.molecule,
+            self.basis,
+            self.params,
+            self.core,
+            occupied.collect(),
+            &controls,
+        );
+        let Ok(full) = full else { return Ok(None) };
+        let at = self.settle(self.kept(full), true)?;
+        Ok(at.converged.then_some(at))
     }
-    let exchange_work = count_exchange_work(core, basis, &pa);
 
-    Ok(DcState {
-        density: p_tot,
-        spin_density: Some(spin),
-        electronic_ev,
-        fermi_energies: fermi,
-        entropy_ev: entropy,
-        gap_ev: gap,
-        converged,
-        iterations,
-        exchange_work,
-    })
-}
+    /// `densities` without the blocks that divide and conquer leaves out.
+    fn kept(&self, mut densities: Vec<Matrix>) -> Vec<Matrix> {
+        let nao = self.basis.nao;
+        for m in &mut densities {
+            let mut kept = Matrix::zeros(nao, nao);
+            for &k in &self.pattern {
+                let (i, j) = (k / nao, k % nao);
+                kept[(i, j)] = m[(i, j)];
+                kept[(j, i)] = m[(j, i)];
+            }
+            *m = kept;
+        }
+        densities
+    }
 
-/// Superposition of atomic densities, truncated to the blocks divide-and-conquer will keep.
-///
-/// Truncating the *guess* the same way as the result matters: an untruncated guess makes the
-/// first Fock build do the full quadratic exchange, and — worse for a test — makes the first
-/// iteration's exchange work depend on the system size in a way the converged one does not.
-fn initial_density(
-    molecule: &Molecule,
-    basis: &Basis,
-    params: &Am1Parameters,
-    _subsystems: &[Subsystem],
-    _dc: &DcOptions,
-) -> Result<Matrix> {
-    let nao = basis.nao;
-    let mut p = Matrix::zeros(nao, nao);
-    for (ia, atom) in molecule.atoms.iter().enumerate() {
-        let elem = params.element(atom.z)?;
-        let off = basis.atom_offset[ia];
-        let n = basis.atom_norb[ia];
-        let zv = elem.core_charge;
-        let n_s = zv.min(2.0);
-        let n_p = (zv - n_s).max(0.0);
-        p[(off, off)] = n_s;
-        if n == 4 {
-            let per_p = n_p / 3.0;
-            for k in 1..4 {
-                p[(off + k, off + k)] = per_p;
+    /// Whether every subsystem is the whole system, with nothing truncated.
+    fn is_whole(&self) -> bool {
+        let nao = self.basis.nao;
+        self.pattern.len() == nao * (nao + 1) / 2 && self.subsystems.iter().all(|s| s.nao() == nao)
+    }
+
+    /// A fixed perturbation of `densities`, on the blocks that are kept.
+    fn scrambled(&self, densities: &[Matrix], seed: u64, amplitude: f64) -> Vec<Matrix> {
+        let scrambler = crate::scramble::Scrambler::new(self.molecule, self.basis);
+        self.kept(scrambler.scrambled(densities, seed, amplitude))
+    }
+
+    /// Superposition of atomic densities, split between the channels in proportion to their
+    /// electrons.
+    fn guess(&self) -> Result<Vec<Matrix>> {
+        let total = crate::scf::sad_density(self.molecule, self.basis, self.params)?;
+        let all: f64 = self.electrons.iter().sum::<f64>().max(1.0);
+        Ok(self
+            .electrons
+            .iter()
+            .map(|n| {
+                let mut p = total.clone();
+                for v in p.as_mut_slice() {
+                    *v *= n / all;
+                }
+                p
+            })
+            .collect())
+    }
+
+    /// Fock matrices of the channels.
+    fn fock(&self, p: &[Matrix]) -> Result<Vec<Matrix>> {
+        let _t = crate::timing::Timer::start("dc:fock");
+        let (m, b, par, c) = (self.molecule, self.basis, self.params, self.core);
+        match p {
+            [total] => Ok(vec![crate::fock::build_fock(m, b, par, c, total)?]),
+            _ => {
+                let total = combined(&p[0], &p[1], 1.0);
+                p.iter()
+                    .map(|spin| crate::fock::build_fock_spin(m, b, par, c, &total, spin))
+                    .collect()
             }
         }
     }
-    Ok(p)
+
+    fn electronic_energy(&self, p: &[Matrix], f: &[Matrix]) -> f64 {
+        let _t = crate::timing::Timer::start("dc:energy");
+        p.iter()
+            .zip(f)
+            .map(|(p, f)| 0.5 * (p.frobenius_dot(&self.core.h_core) + p.frobenius_dot(f)))
+            .sum()
+    }
+
+    /// Iterate from `start`, and once more without extrapolation if that does not settle.
+    fn settle(&self, start: Vec<Matrix>, patient: bool) -> Result<DcState> {
+        let first = self.run(start, Mixing::Diis)?;
+        if first.converged || !patient {
+            return Ok(first);
+        }
+        for step in [0.2, 0.05] {
+            let next = self.run(first.channels.clone(), Mixing::Damped(step))?;
+            if next.converged {
+                return Ok(next);
+            }
+        }
+        Ok(first)
+    }
+
+    fn run(&self, mut p: Vec<Matrix>, mixing: Mixing) -> Result<DcState> {
+        let nao = self.basis.nao;
+        let channels = p.len();
+        let mut diis = DensityDiis::new(8, nao, self.pattern.clone(), channels);
+        let mut e_old = 0.0;
+        let mut converged = false;
+        let mut iterations = 0;
+        let mut fermi = vec![0.0; channels];
+        let mut entropy = 0.0;
+        let mut gap = 0.0;
+        let mut partial = false;
+        let mut residual = f64::INFINITY;
+
+        for iter in 0..self.dc.max_scf {
+            crate::interrupt::check()?;
+            iterations = iter + 1;
+            let f = self.fock(&p)?;
+            let e = self.electronic_energy(&p, &f);
+
+            // Each channel gets its own chemical potential, because the multiplicity fixes each
+            // channel's electron count separately. One shared level would let the two exchange
+            // electrons and the multiplicity would drift away from what was asked for.
+            let mut out = Vec::with_capacity(channels);
+            (entropy, gap, partial) = (0.0, f64::INFINITY, false);
+            for (c, fc) in f.iter().enumerate() {
+                let solutions = solve_subsystems(fc, self.subsystems)?;
+                let (fractions, mu, ts) = {
+                    let _t = crate::timing::Timer::start("dc:fermi");
+                    common_fermi(
+                        &solutions,
+                        self.capacity,
+                        self.electrons[c],
+                        self.dc.filling,
+                    )?
+                };
+                out.push(assemble_density(
+                    nao,
+                    self.basis,
+                    self.subsystems,
+                    &solutions,
+                    &fractions,
+                    self.capacity,
+                ));
+                fermi[c] = mu;
+                entropy += ts;
+                gap = smallest_gap(&solutions, mu).min(gap);
+                partial |= partly_filled(&solutions, &fractions);
+            }
+
+            let dp = p
+                .iter()
+                .zip(&out)
+                .map(|(a, b)| rms_diff(a, b))
+                .fold(0.0, f64::max);
+            residual = dp;
+            let de = (e - e_old).abs();
+            e_old = e;
+            if iter > 0 && de < self.dc.e_tol && dp < self.dc.p_tol {
+                p = out;
+                converged = true;
+                break;
+            }
+
+            // Timed as one block: every step from here to the next density is a pass over an
+            // `nao × nao` matrix, and they are only worth separating if the block is large.
+            let _t = crate::timing::Timer::start("dc:diis");
+            let extrapolated = match mixing {
+                Mixing::Diis => {
+                    diis.push(&p, &out);
+                    diis.extrapolate()
+                }
+                Mixing::Damped(_) => None,
+            };
+            let step = match mixing {
+                Mixing::Diis => self.dc.mixing,
+                Mixing::Damped(step) => step.min(self.dc.mixing),
+            };
+            p = extrapolated.unwrap_or_else(|| {
+                p.iter()
+                    .zip(&out)
+                    .map(|(old, new)| {
+                        let mut mixed = old.clone();
+                        for (m, o) in mixed.as_mut_slice().iter_mut().zip(new.as_slice()) {
+                            *m += step * (o - *m);
+                        }
+                        mixed
+                    })
+                    .collect()
+            });
+        }
+
+        let f = self.fock(&p)?;
+        let (density, spin_density) = match p.as_slice() {
+            [total] => (total.clone(), None),
+            _ => (
+                combined(&p[0], &p[1], 1.0),
+                Some(combined(&p[0], &p[1], -1.0)),
+            ),
+        };
+        let electronic_ev = self.electronic_energy(&p, &f)
+            + crate::fock::long_range_energy_term(
+                self.molecule,
+                self.basis,
+                self.params,
+                self.core,
+                &density,
+            )?;
+        let exchange_work = count_exchange_work(self.core, self.basis, &p[0]);
+        Ok(DcState {
+            channels: p,
+            density,
+            spin_density,
+            electronic_ev,
+            fermi_energies: fermi,
+            entropy_ev: entropy,
+            gap_ev: gap,
+            partial,
+            converged,
+            residual,
+            iterations,
+            exchange_work,
+        })
+    }
+}
+
+impl DcState {
+    fn free_energy(&self) -> f64 {
+        self.electronic_ev - self.entropy_ev
+    }
+}
+
+/// `a + sign · b`.
+fn combined(a: &Matrix, b: &Matrix, sign: f64) -> Matrix {
+    let mut out = a.clone();
+    for (x, y) in out.as_mut_slice().iter_mut().zip(b.as_slice()) {
+        *x += sign * y;
+    }
+    out
 }
 
 /// Analytic stress tensor (eV/Bohr³) at the converged divide-and-conquer density.
@@ -1310,6 +1617,8 @@ pub fn divide_conquer_stress(
     options: &Am1Options,
     result: &DcResult,
 ) -> Result<crate::math::Mat3> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let cell = molecule.cell.ok_or_else(|| {
         Am1Error::InvalidInput("a divide-and-conquer stress needs a periodic cell".into())
     })?;
@@ -1372,62 +1681,36 @@ pub fn divide_conquer_stress(
         }
     }
 
-    // Far-field monopole pairs, when the pair list was screened. Their virial is a pair virial
-    // like the near ones, just over a cheaper kernel — but it lives here rather than in the
-    // electronic pass because those pairs are not in the pair list at all.
-    if let Some(far) =
-        crate::farfield::FarField::new(molecule, params, options.multipole_cutoff.unwrap_or(0.0))?
-    {
-        let charges = crate::pbc::ewald::net_charges(molecule, &basis, params, &result.density)?;
-        let far_virial = far.virial(&charges);
-        for (a, row) in virial.iter_mut().enumerate() {
-            for (b, v) in row.iter_mut().enumerate() {
-                *v += far_virial[a][b];
-            }
-        }
-    }
-
     // Long-range monopole correction: its own strain derivative, not a pair virial. Built *with*
-    // the Klopman–Ohno tail, because the SCF this differentiates was converged with it — and the
-    // tail's strain derivative is a separate term, since it is not a function of pair separation.
-    if let Some((monopole, kernel)) = crate::pbc::ewald::LongRangeMonopole::for_molecule_with(
+    // the Klopman–Ohno tail, because the SCF this differentiates was converged with it.
+    if let Some(monopole) = crate::pbc::ewald::LongRangeMonopole::for_model(
         molecule,
-        options
-            .klopman_ohno_tail
-            .then_some((params, options.realspace_cutoff)),
+        params,
+        &basis,
         &neighbors,
         options.ewald,
+        options
+            .klopman_ohno_tail
+            .then_some(options.realspace_cutoff),
     )? {
         let charges = crate::pbc::ewald::net_charges(molecule, &basis, params, &result.density)?;
-        let strain = crate::pbc::ewald::LongRangeMonopole::energy_strain(
-            molecule, &neighbors, &kernel, &charges,
-        )?;
-        let tail = monopole.klopman_ohno_strain(&charges);
+        let strain = monopole.energy_strain(molecule, &charges);
         for (a, row) in virial.iter_mut().enumerate() {
             for (b, v) in row.iter_mut().enumerate() {
-                *v += strain[a][b] + tail[a][b];
+                *v += strain[a][b];
+            }
+        }
+        if let Some(s) = &monopole.surface {
+            let strain = s.strain(&s.moments(&result.density))?;
+            for (row, add) in virial.iter_mut().zip(&strain) {
+                for (v, x) in row.iter_mut().zip(add) {
+                    *v += x;
+                }
             }
         }
     }
 
-    let measure = cell.measure();
-    let mut stress = crate::math::Mat3::zero();
-    for alpha in 0..3 {
-        for beta in 0..3 {
-            // A non-periodic direction has no cell length to differentiate.
-            let v = if cell.periodic[alpha] && cell.periodic[beta] {
-                virial[alpha][beta] / measure
-            } else {
-                0.0
-            };
-            let col = &mut stress.col[beta];
-            match alpha {
-                0 => col.x = v,
-                1 => col.y = v,
-                _ => col.z = v,
-            }
-        }
-    }
+    let stress = crate::pbc::gradient::stress_from_virial(&cell, &virial);
     Ok(stress)
 }
 
@@ -1451,6 +1734,8 @@ pub fn divide_conquer_gradient(
     options: &Am1Options,
     result: &DcResult,
 ) -> Result<Vec<Vec3>> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let basis = Basis::build(molecule, params)?;
     // The same pair list the divide-and-conquer SCF used, so the force differentiates the energy
     // that was actually reported. Passing a molecular list here — which this did until the
@@ -1533,7 +1818,9 @@ pub struct DcOptResult {
     pub molecule: Molecule,
     pub dc: DcResult,
     pub converged: bool,
+    /// Steps taken: one less than there are points in [`Self::trajectory`].
     pub iterations: usize,
+    pub termination: crate::optimizer::Termination,
     pub trajectory: Vec<DcOptStep>,
 }
 
@@ -1547,13 +1834,11 @@ pub struct DcOptResult {
 /// to carry a `DcResult` through, and the two result types have no useful supertype. This is the
 /// same split [`crate::pbc::optimizer`] made, for the same reason.
 ///
-/// # The line search accepts the divide-and-conquer energy
+/// # Which function is descended
 ///
-/// Not the full-SCF energy at the same geometry. `E_dc` is what `divide_conquer_gradient`
-/// differentiates, so it is the function whose stationary point this is looking for; testing the
-/// Armijo condition against a different functional would leave the search accepting steps that do
-/// not decrease the thing being minimized. The two agree to the buffer's accuracy, which is
-/// exactly the size of error that a line search notices and an energy report does not.
+/// The divide-and-conquer energy at each geometry, not the full-SCF one: that is what
+/// [`divide_conquer_gradient`] differentiates, up to the truncation. Where the two part ways the
+/// force is followed, within a tolerance of 1e-4 eV per atom.
 ///
 /// # Fermi smearing and the free energy
 ///
@@ -1561,13 +1846,14 @@ pub struct DcOptResult {
 /// ([`DcOptions::filling`]), so the quantity that is variational is the free energy `E − TS`, not
 /// `E`, and that is what the line search descends here.
 ///
-/// Whether the analytic force differentiates `E` or `E − TS` is **not settled by measurement**.
-/// `tests/dc_optimize.rs` finite-differences both on a water trimer and gets the same number to
-/// eight digits, because a 16 eV gap at `kt = 0.1 eV` leaves the entropy identically zero — so
-/// the test pins the force's accuracy and cannot distinguish the two. The free energy is the
-/// safe choice of the two: it is the functional a finite-temperature ensemble minimizes, so on a
-/// system where they *do* differ it is the one the search should be following. A partially
-/// occupied system would settle it, and there is no such test yet.
+/// The analytic force is the derivative of `E − TS` and not of `E` (`tests/dc_optimize.rs`
+/// measures it on a system with partly filled levels), so it is the right function to descend.
+///
+/// # The subsystems stay put while the atoms move
+///
+/// The energy steps when an atom enters or leaves a buffer, and a line search cannot cross a
+/// step. So the subsystems and the blocks kept are those of the starting geometry until the
+/// forces have converged, and are then settled anew, until a geometry is converged with its own.
 pub fn optimize_divide_conquer(
     molecule: &Molecule,
     params: &Am1Parameters,
@@ -1575,92 +1861,102 @@ pub fn optimize_divide_conquer(
     dc_options: &DcOptions,
     opt: &crate::optimizer::OptOptions,
 ) -> Result<DcOptResult> {
-    use crate::optimizer::{axpy, dot, flatten, flatten_grad, set_positions, unflatten, Lbfgs};
-
-    let ndof = 3 * molecule.atoms.len();
-    let mut mol = molecule.clone();
-
-    // Energy, gradient and the result object, at the current geometry.
-    let evaluate = |m: &Molecule| -> Result<(DcResult, Vec<f64>, f64)> {
-        let dc = run_divide_conquer(m, params, scf_options, dc_options)?;
-        let g = divide_conquer_gradient(m, params, scf_options, &dc)?;
-        let max = g.iter().fold(0.0_f64, |acc, v| {
-            acc.max(v.x.abs()).max(v.y.abs()).max(v.z.abs())
-        });
-        Ok((dc, flatten_grad(&g), max))
+    crate::optimizer::check_force_tolerance(opt.gtol)?;
+    use crate::optimizer::{
+        check_bounded, flatten, flatten_grad, limit_atom_steps, max_abs, minimize, set_positions,
+        unflatten, Descent, Point, Termination,
+    };
+    let options = scf_options.prepared(molecule)?.1;
+    check_bounded(molecule, &options)?;
+    dc_options.validate()?;
+    let evaluate = |x: Vec<f64>, fixed: &[Subsystem]| -> Result<Point<(Molecule, DcResult)>> {
+        let mut m = molecule.clone();
+        set_positions(&mut m, &x);
+        let dc = run_on_subsystems(&m, params, &options, dc_options, Some(fixed))?;
+        if !dc.converged {
+            return Err(Am1Error::ScfNotConverged {
+                iterations: dc.iterations,
+                error: dc.residual,
+            });
+        }
+        let gradient = flatten_grad(&divide_conquer_gradient(&m, params, &options, &dc)?);
+        Ok(Point {
+            x,
+            energy: dc.free_energy_ev(),
+            converged: max_abs(gradient.iter().copied()) < opt.gtol,
+            gradient,
+            edge: false,
+            state: (m, dc),
+        })
+    };
+    let step_of = |p: &Point<(Molecule, DcResult)>| DcOptStep {
+        energy_ev: p.state.1.total_ev,
+        heat_of_formation_kcal: p.state.1.heat_of_formation_kcal,
+        max_gradient: max_abs(p.gradient.iter().copied()),
+        positions: unflatten(&p.x),
     };
 
-    let mut x = flatten(&mol);
-    let (mut dc, mut g, mut max_grad) = evaluate(&mol)?;
-    let mut energy = dc.free_energy_ev();
-    let mut memory = Lbfgs::new(opt.history);
-    let mut trajectory = vec![DcOptStep {
-        energy_ev: dc.total_ev,
-        heat_of_formation_kcal: dc.heat_of_formation_kcal,
-        max_gradient: max_grad,
-        positions: unflatten(&x),
-    }];
-    let mut converged = max_grad < opt.gtol;
+    let mut trajectory = Vec::new();
     let mut iterations = 0;
-
-    for iter in 0..opt.max_iter {
-        iterations = iter + 1;
-        if converged {
+    let mut subsystems = subsystems_of(molecule, params, &options, dc_options)?;
+    let mut at = evaluate(flatten(molecule), &subsystems)?;
+    trajectory.push(step_of(&at));
+    let mut termination = Termination::Converged;
+    for _ in 0..MAX_ROUNDS {
+        let how = Descent {
+            max_iter: opt.max_iter.saturating_sub(iterations),
+            history: opt.history,
+            // How far the force may lead uphill: it is not exactly the slope of this energy (see
+            // `divide_conquer_gradient`), and in a conjugated molecule the two disagree by this
+            // much. Following the force ends nearer the minimum of the full SCF.
+            noise: 1.0e-4 * molecule.atoms.len() as f64,
+            limit: &limit_atom_steps,
+        };
+        let (end, steps, why) = minimize(
+            at,
+            &how,
+            |x| evaluate(x, &subsystems),
+            |p| trajectory.push(step_of(p)),
+        )?;
+        iterations += steps;
+        termination = why;
+        // The atoms have moved, and the subsystems this geometry gets on its own may be others.
+        let fresh = subsystems_of(&end.state.0, params, &options, dc_options)?;
+        let same = subsystems == fresh;
+        at = end;
+        if same {
             break;
         }
-        let d = memory.direction(&g, max_grad);
-        let g_dot_d = dot(&g, &d);
-        let mut step = 1.0;
-        let c1 = 1.0e-4;
-        let mut x_new;
-        let mut ok = false;
-        loop {
-            x_new = x.clone();
-            axpy(&mut x_new, step, &d);
-            set_positions(&mut mol, &x_new);
-            if let Ok(r) = run_divide_conquer(&mol, params, scf_options, dc_options) {
-                if r.free_energy_ev() <= energy + c1 * step * g_dot_d {
-                    ok = true;
-                    break;
-                }
-            }
-            step *= 0.5;
-            if step < 1.0e-8 {
-                break;
-            }
-        }
-        if !ok {
-            set_positions(&mut mol, &x);
-            break;
-        }
-        let (dc_new, g_new, max_new) = evaluate(&mol)?;
-        memory.push(
-            (0..ndof).map(|i| x_new[i] - x[i]).collect(),
-            (0..ndof).map(|i| g_new[i] - g[i]).collect(),
+        // However the round ended, what is returned has the energy and the forces that a calculation
+        // on it gives.
+        subsystems = fresh;
+        at = evaluate(at.x, &subsystems)?;
+        trajectory.push(step_of(&at));
+        // With other subsystems a lower energy may well be found.
+        let go_on = matches!(
+            termination,
+            Termination::Converged | Termination::LineSearch
         );
-        x = x_new;
-        g = g_new;
-        energy = dc_new.free_energy_ev();
-        max_grad = max_new;
-        dc = dc_new;
-        converged = max_grad < opt.gtol;
-        trajectory.push(DcOptStep {
-            energy_ev: dc.total_ev,
-            heat_of_formation_kcal: dc.heat_of_formation_kcal,
-            max_gradient: max_grad,
-            positions: unflatten(&x),
-        });
+        if !go_on || iterations >= opt.max_iter {
+            break;
+        }
     }
-
-    set_positions(&mut mol, &x);
+    if termination == Termination::Converged && !at.converged {
+        // The subsystems would not settle.
+        termination = Termination::IterationLimit;
+    }
     Ok(DcOptResult {
-        molecule: mol,
-        dc,
-        converged,
+        molecule: at.state.0,
+        dc: at.state.1,
+        converged: termination == Termination::Converged && at.converged,
         iterations,
+        termination,
         trajectory,
     })
 }
+
+/// Times the subsystems are settled anew during a relaxation.
+const MAX_ROUNDS: usize = 6;
 
 #[cfg(test)]
 mod tests {

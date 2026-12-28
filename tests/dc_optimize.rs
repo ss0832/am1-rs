@@ -23,7 +23,7 @@ use am1_rs::fermi::Filling;
 use am1_rs::optimizer::{optimize, OptOptions};
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Three waters, far enough apart that a small core size gives a genuine partition.
 ///
@@ -169,9 +169,12 @@ fn a_divide_and_conquer_relaxation_descends_and_removes_the_force() {
         first.max_gradient,
         last.max_gradient
     );
+    // The force is not exactly the slope of this energy, and the relaxation follows the force:
+    // `optimize_divide_conquer` documents how far uphill that may lead.
+    let rise = 1.0e-4 * molecule.atoms.len() as f64;
     for pair in res.trajectory.windows(2) {
         assert!(
-            pair[1].energy_ev <= pair[0].energy_ev + 1.0e-6,
+            pair[1].energy_ev <= pair[0].energy_ev + rise,
             "the trajectory went uphill: {} -> {}",
             pair[0].energy_ev,
             pair[1].energy_ev
@@ -293,7 +296,7 @@ fn the_front_ends_agree_on_the_default_partition() {
         );
     }
     assert!(
-        wrapper.contains("optimize: bool = False") && wrapper.contains("bool(optimize)"),
+        wrapper.contains("optimize: bool = False") && wrapper.contains("optimize=optimize,"),
         "the wrapper must both accept `optimize` and forward it"
     );
 
@@ -308,4 +311,49 @@ fn the_front_ends_agree_on_the_default_partition() {
         "the ASE calculator's buffer_radius default is not {:.1}",
         d.buffer_radius
     );
+}
+
+/// Whatever ends a relaxation, the energy and the forces that come with the structure are those a
+/// calculation on it gives. When it was not convergence, they were those with the subsystems of the
+/// structure it had started from: 1.9 eV off here.
+#[test]
+fn an_unfinished_relaxation_reports_the_energy_of_its_structure() {
+    let params = Am1Parameters::standard().unwrap();
+    let options = Am1Options::default();
+    let water = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]];
+    let mut atoms = Vec::new();
+    for i in 0..4 {
+        let k = i as f64;
+        for (j, x) in water.iter().enumerate() {
+            // Off any symmetry.
+            let off = 0.05 * (2.3 * k + 1.7 * j as f64).sin();
+            atoms.push(Atom {
+                z: if j == 0 { 8 } else { 1 },
+                position: Vec3::new(
+                    x[0] + 2.9 * k + off,
+                    x[1] + 0.3 * (k % 2.0) - off,
+                    x[2] + 0.2 * k + 0.5 * off,
+                ) * ANG,
+            });
+        }
+    }
+    let waters = Molecule::new(atoms);
+    let dc = DcOptions {
+        core_size: 6,
+        buffer_radius: 6.0,
+        ..DcOptions::default()
+    };
+    for max_iter in [30, 60] {
+        let opt = OptOptions {
+            max_iter,
+            ..OptOptions::default()
+        };
+        let r = optimize_divide_conquer(&waters, &params, &options, &dc, &opt).unwrap();
+        let again = run_divide_conquer(&r.molecule, &params, &options, &dc).unwrap();
+        let d = r.dc.total_ev - again.total_ev;
+        assert!(d.abs() < 1.0e-5, "{max_iter} steps: {d} eV");
+        assert_eq!(r.dc.subsystems, again.subsystems);
+        let last = r.trajectory.last().unwrap();
+        assert!((last.energy_ev - again.total_ev).abs() < 1.0e-5);
+    }
 }

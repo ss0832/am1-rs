@@ -9,7 +9,8 @@
 //! `BCCPARM.DAT` → AMBER-ready per-atom charges, optionally written as mol2.
 //!
 //! **Provenance.** The 405 bond-charge-correction parameters are the exact antechamber
-//! `BCCPARM.DAT` file from AmberTools (GPL-3), and the atom-type scheme is its`n//! `ATOMTYPE_BCC.DEF`. Both are retained under `third_party/antechamber/` beside the licence
+//! `BCCPARM.DAT` file from AmberTools (GPL-3), and the atom-type scheme is its
+//! `ATOMTYPE_BCC.DEF`. Both are retained under `third_party/antechamber/` beside the licence
 //! that covers them and the README that records where they came from; both are `include_str!`-ed
 //! from there. See `THIRD_PARTY_NOTICES.md`.
 //!
@@ -23,10 +24,10 @@
 //! | 1 single | 247 | a single bond |
 //! | 2 double | 37 | a double bond |
 //! | 3 triple | 3 | a triple bond |
-//! | 6 conjugated | 6 | a delocalized bond whose centre is nitrogen — nitro, N-oxide |
+//! | 6 conjugated | 6 | N–O of a nitroso compound, a nitrone or an aromatic N-oxide |
 //! | 7 aromatic single | 25 | an aromatic bond that is formally single in the Kekulé structure |
 //! | 8 aromatic double | 15 | …and one that is formally double |
-//! | 9 delocalized | 21 | carboxylate, phosphate, sulfonate |
+//! | 9 delocalized | 21 | carboxylate, nitro, phosphate, sulfonate; the single bond of any O⁻ |
 //! | 10 aromatic | 25 | an aromatic bond with **no resolved** single/double character |
 //! | 11 same type | 26 | both ends the same atom type, where no other code is tabulated |
 //!
@@ -44,12 +45,15 @@
 //! Mulliken charges. The charges were right (the correction is zero); the warning was not, and
 //! [`BccResult::warnings`] is the thing callers are told to check.
 //!
-//! **Parity note.** The BCC *parameter values* are exact, and since 0.2.2 the atom typing is not a
-//! transcription of `ATOMTYPE_BCC.DEF` either — [`atomtype`] **interprets the file**, so the rules
-//! and their order are the file's. What remains a reimplementation is the layer underneath: the
-//! *perception* of rings, aromaticity and bond orders from geometry, which antechamber derives from
-//! its own penalty-based bond-order assignment. Anything the perception could not do confidently is
-//! reported in [`BccResult::warnings`] rather than silently guessed.
+//! **Parity with antechamber.** The parameters are the file's, the atom types come from interpreting
+//! the file ([`atomtype`]), and the perception of rings, aromaticity, bond orders and bond types
+//! follows the rules of antechamber's `bondtype`. The result is compared with that of the program
+//! for 383 molecules and ions in `tests/antechamber_reference.rs`. Two things are different on
+//! purpose. Where several structures are equally good antechamber takes the first, which depends on
+//! the order of the atoms, and here their mean is taken. And unlike with antechamber's default,
+//! charges of atoms that are equivalent in the graph are **not** averaged: the three hydrogens of a
+//! methyl group keep what the conformation gives them. Anything the perception could not do
+//! confidently is reported in [`BccResult::warnings`] rather than silently guessed.
 
 pub mod atomtype;
 
@@ -93,6 +97,8 @@ pub struct BccResult {
     /// running the whole `O(N²)` pair scan and ring search a second time — and, worse, meant the
     /// file could in principle disagree with the charges it was written next to.
     pub bonds: Vec<(usize, usize, BondOrder)>,
+    /// Per bond of [`Self::bonds`], its order in the Lewis structure used: 1, 2 or 3.
+    pub lewis_orders: Vec<u8>,
 }
 
 /// Compute AM1-BCC charges for a molecule.
@@ -101,19 +107,71 @@ pub fn am1_bcc_charges(
     params: &Am1Parameters,
     scf_opts: &Am1Options,
 ) -> Result<BccResult> {
+    if params.method != crate::method::NddoMethod::Am1 {
+        return Err(crate::Am1Error::InvalidInput(format!(
+            "AM1-BCC corrections were fitted to AM1 charges and mean nothing on those of {}",
+            params.method
+        )));
+    }
+    molecule.require_molecule("AM1-BCC charges")?;
     let scf = run_am1(molecule, params, scf_opts)?;
     let mulliken = scf.charges.clone();
-    let topo = Topology::perceive(molecule);
-    let types = assign_bcc_types(molecule, &topo);
-    let table = bcc_table_shared();
+    let charge = resolved_charge(molecule, scf_opts)?;
+    // Bonds that have no parameter: a structure without any is the one the table was made for.
+    let uncorrected = |topo: &Topology| {
+        let mut missing = Vec::new();
+        let types = assign_bcc_types(molecule, topo);
+        corrections(topo, &types, Some(&mut missing));
+        missing.len()
+    };
+    let (topo, alternatives) = Topology::structures(molecule, Some(charge), &uncorrected);
     let mut warnings = topo.warnings.clone();
-
+    let types = assign_bcc_types(molecule, &topo);
+    let mut shift = corrections(&topo, &types, Some(&mut warnings));
+    // Where a structure can be drawn in several ways that are equally good, no one of them is the
+    // molecule: with the corrections of any one, the two ends of an enolate would get different
+    // charges, and which end got which would hang on a rounding. Their mean is taken.
+    let drawn = shift.clone();
+    for structures in &alternatives {
+        let weight = 1.0 / structures.len() as f64;
+        for topo in structures {
+            let types = assign_bcc_types(molecule, topo);
+            let other = corrections(topo, &types, None);
+            for ((s, x), here) in shift.iter_mut().zip(other).zip(&drawn) {
+                *s += weight * (x - here);
+            }
+        }
+    }
     let mut charges = mulliken.clone();
+    for (bond, delta) in topo.bonds.iter().zip(&shift) {
+        charges[bond.i] += delta;
+        charges[bond.j] -= delta;
+    }
+
+    Ok(BccResult {
+        charges,
+        atom_types: types.iter().map(|t| t.to_string()).collect(),
+        mulliken,
+        warnings,
+        bonds: topo.bonds.iter().map(|b| (b.i, b.j, b.order)).collect(),
+        lewis_orders: topo.lewis_order,
+    })
+}
+
+/// The total charge the SCF was run with.
+fn resolved_charge(molecule: &Molecule, options: &Am1Options) -> Result<f64> {
+    Ok(crate::scf::resolve_charge_state(molecule, options.charge, options.multiplicity)?.0)
+}
+
+/// What each bond moves from its atom `j` to its atom `i`.
+fn corrections(topo: &Topology, types: &[u32], mut warnings: Option<&mut Vec<String>>) -> Vec<f64> {
+    let table = bcc_table_shared();
+    let mut shift = vec![0.0; topo.bonds.len()];
     for (k, bond) in topo.bonds.iter().enumerate() {
         let (ta, tb) = (types[bond.i], types[bond.j]);
         // The bond type, and the fallbacks to try when the more specific one is not tabulated.
         // See `antechamber_bond_codes`.
-        let codes = antechamber_bond_codes(molecule, &topo, bond, k, ta, tb);
+        let codes = antechamber_bond_codes(topo, bond, k, ta, tb);
         let bt = codes[0];
         let found = codes.iter().find_map(|&code| {
             // Directional lookup: parameter δ for (ta,tb,code) shifts +δ onto atom i, −δ onto j;
@@ -124,28 +182,22 @@ pub fn am1_bcc_charges(
                 .or_else(|| table.get(&(tb, ta, code)).map(|&d| -d))
         });
         if let Some(delta) = found {
-            charges[bond.i] += delta;
-            charges[bond.j] -= delta;
+            shift[k] = delta;
         } else if ta != 0 && tb != 0 {
             // A typed bond with no parameter. Worth saying: the charges returned are then not
             // AM1-BCC charges for that bond, they are the raw AM1 ones.
             // ASCII only: this reaches the user through both CLIs, whose output has to encode
             // under a cp932 or C locale. See the note in `src/bin/am1_rs.rs`.
-            warnings.push(format!(
-                "no bond charge correction for atoms {}-{} (types {ta}-{tb}, bond type {bt}); \
-                 that bond is left at its raw AM1 Mulliken charges",
-                bond.i, bond.j
-            ));
+            if let Some(w) = &mut warnings {
+                w.push(format!(
+                    "no bond charge correction for atoms {}-{} (types {ta}-{tb}, bond type {bt}); \
+                     that bond is left at its raw AM1 Mulliken charges",
+                    bond.i, bond.j
+                ));
+            }
         }
     }
-
-    Ok(BccResult {
-        charges,
-        atom_types: types.iter().map(|t| t.to_string()).collect(),
-        mulliken,
-        warnings,
-        bonds: topo.bonds.iter().map(|b| (b.i, b.j, b.order)).collect(),
-    })
+    shift
 }
 
 /// The parsed `BCCPARM.DAT`, built once per process.
@@ -219,19 +271,17 @@ fn parse_bcc_table() -> HashMap<(u32, u32, u32), f64> {
 ///   without a resolved order, which is **10**. That reading of 10 is an interpretation of the
 ///   name rather than something a source states, and it is recorded here as such; it cannot affect
 ///   a charge for the reason above.
-/// * **Delocalized → 6 or 9**, following how the file is organized: type 6 is tabulated only for
-///   nitrogen–chalcogen pairs (all six entries are `2x–31` or `25–51`, i.e. nitro and N-oxide), and
-///   type 9 for everything else bonded to a divalent-oxygen or sulfur type (carboxylate, phosphate,
-///   sulfonate). So the centre atom being nitrogen is what selects 6.
+/// * **Conjugated → 6**, the bond of a nitroso group or an N-oxide, and **delocalized → 9**, that of
+///   a carboxylate, nitro, phosphate or sulfonate group and of any O⁻. [`crate::topology`] decides
+///   between them as antechamber's `bondtype` does.
 fn antechamber_bond_codes(
-    molecule: &Molecule,
     topo: &Topology,
     bond: &crate::topology::Bond,
     bond_index: usize,
     ta: u32,
     tb: u32,
 ) -> Vec<u32> {
-    let primary = bond_code_for_order(molecule, topo, bond, bond_index);
+    let primary = bond_code_for_order(topo, bond, bond_index);
     let mut chain = match primary {
         // Aromatic double and generic aromatic both fall back to aromatic single, which is the one
         // tabulated for every aromatic pair.
@@ -251,18 +301,13 @@ fn antechamber_bond_codes(
     chain
 }
 
-fn bond_code_for_order(
-    molecule: &Molecule,
-    topo: &Topology,
-    bond: &crate::topology::Bond,
-    bond_index: usize,
-) -> u32 {
+fn bond_code_for_order(topo: &Topology, bond: &crate::topology::Bond, bond_index: usize) -> u32 {
     match bond.order {
         BondOrder::Single => 1,
         BondOrder::Double => 2,
         BondOrder::Triple => 3,
         BondOrder::Aromatic => {
-            if !topo.kekule_unique {
+            if !topo.kekule_resolved[bond_index] {
                 10 // aromatic, with no resolved single/double character
             } else if topo.kekule_double[bond_index] {
                 8 // aromatic double
@@ -270,17 +315,8 @@ fn bond_code_for_order(
                 7 // aromatic single
             }
         }
-        BondOrder::Delocalized => {
-            // The chalcogen is the terminal atom; the other end is the group's centre.
-            let terminal_is_j =
-                matches!(molecule.atoms[bond.j].z, 8 | 16) && topo.neighbors[bond.j].len() == 1;
-            let centre = if terminal_is_j { bond.i } else { bond.j };
-            if molecule.atoms[centre].z == 7 {
-                6
-            } else {
-                9
-            }
-        }
+        BondOrder::Conjugated => 6,
+        BondOrder::Delocalized => 9,
     }
 }
 
@@ -324,14 +360,13 @@ pub fn to_mol2(molecule: &Molecule, bcc: &BccResult) -> String {
     }
     s.push_str("@<TRIPOS>BOND\n");
     for (k, (bi, bj, order)) in bonds.iter().enumerate() {
-        let code = match order {
-            BondOrder::Single => "1",
-            BondOrder::Double => "2",
-            BondOrder::Triple => "3",
-            BondOrder::Aromatic => "ar",
-            // MOL2 has no delocalized order of its own; `am` (amide) is the Tripos code for a
-            // partial bond of this kind and is what a carboxylate or nitro group is written as.
-            BondOrder::Delocalized => "am",
+        // MOL2 has no delocalized order, and its `am` is an amide's C-N: a reader would take a
+        // carboxylate's oxygens for nitrogens. The Lewis structure is what every reader knows.
+        let code = match (order, bcc.lewis_orders.get(k)) {
+            (BondOrder::Aromatic, _) => "ar",
+            (_, Some(2)) => "2",
+            (_, Some(3)) => "3",
+            _ => "1",
         };
         s.push_str(&format!(
             "{:>6} {:>5} {:>5} {}\n",

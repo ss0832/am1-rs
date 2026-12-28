@@ -48,10 +48,8 @@
 //!
 //! The `42.2561` is `N_A/(12 ε₀ c²)` expressed in those units — a conversion between unit systems
 //! of an already-computed observable, involving no model quantity, so it uses CODATA values. The
-//! step *into* those units, `1 e = 4.803 D/Å`, does involve one: it divides by the Bohr radius,
-//! and this crate's Bohr is MOPAC7's `0.529167 Å` rather than CODATA's, because that is the
-//! length its own dipoles are expressed in. Mixing the two would be a fraction of a percent on
-//! every intensity, which is exactly the kind of error that never announces itself.
+//! step *into* those units, `1 e = 4.803 D/Å`, uses the Bohr radius the dipoles themselves are
+//! expressed in, [`crate::constants::AM1_A0`].
 
 use crate::basis::Basis;
 use crate::constants::{ANGSTROM_TO_BOHR, AU_DIPOLE_TO_DEBYE};
@@ -179,6 +177,7 @@ pub fn dipole_derivatives(
     params: &Am1Parameters,
     options: &Am1Options,
 ) -> Result<Matrix> {
+    molecule.require_molecule("the atomic polar tensor")?;
     let response = analytic_hessian_with_response(molecule, params, options, 1.0e-3)?;
     dipole_derivatives_from_response(molecule, params, &response)
 }
@@ -192,6 +191,7 @@ pub fn ir_spectrum(
     params: &Am1Parameters,
     options: &Am1Options,
 ) -> Result<IrSpectrum> {
+    molecule.require_molecule("an infrared spectrum")?;
     let response = analytic_hessian_with_response(molecule, params, options, 1.0e-3)?;
     ir_spectrum_from_response(molecule, params, &response)
 }
@@ -208,7 +208,11 @@ pub fn ir_spectrum_from_response(
     response: &HessianResponse,
 ) -> Result<IrSpectrum> {
     let apt = dipole_derivatives_from_response(molecule, params, response)?;
-    let modes = vibrational_analysis_from_hessian(molecule, response.hessian.clone())?;
+    let modes = vibrational_analysis_from_hessian(
+        molecule,
+        response.hessian.clone(),
+        response.electric_field,
+    )?;
     Ok(assemble(molecule, apt, modes))
 }
 

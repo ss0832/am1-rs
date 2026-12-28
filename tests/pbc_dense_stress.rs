@@ -4,7 +4,7 @@
 //!
 //! `pbc_gradient.rs` checks the stress in a 14 Bohr cell with a 12 Bohr exchange cutoff, where
 //! the taper barely engages. This file covers the opposite regime — an 11.3 Bohr cell with a
-//! 10 Bohr cutoff, so a large fraction of the image pairs sit inside the taper's transition
+//! 5.6 Bohr cutoff, so a large fraction of the image pairs sit inside the taper's transition
 //! region — because that is the regime a molecular-dynamics run under a barostat actually
 //! visits, and it is the one where a missing `taper'(r)` term in the *virial* (as opposed to
 //! the force) would show up.
@@ -14,14 +14,14 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{pbc_energy_and_gradient, run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn options() -> PbcOptions {
     PbcOptions {
         kmesh: KMesh::Gamma,
         fold_time_reversal: false,
         realspace_cutoff: 40.0,
-        exchange_cutoff: Some(10.0),
+        exchange_cutoff: Some(5.6),
         smearing_ev: 0.0,
         e_tol: 1.0e-12,
         p_tol: 1.0e-11,

@@ -37,7 +37,7 @@ use am1_rs::overlap::diatom_overlap;
 use am1_rs::scf::{run_am1, Am1Options};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Orbital indices inside an atom's block: `s` and the three `p`.
 const S: usize = 0;

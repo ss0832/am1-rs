@@ -31,9 +31,10 @@
 
 use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
+use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Smallest cell these tests use.
 ///
@@ -138,30 +139,30 @@ fn a_molecule_in_a_large_box_approaches_the_molecular_energy_as_the_cube_of_the_
 
     // And the coefficient is not free either: it must be `−2π|p|²/3`.
     //
-    // The dipole that matters is the **point-charge** one built from the net atomic charges,
-    // not the reported AM1 dipole — the monopole correction never sees the sp hybridization
-    // contribution that makes up the rest of the latter. Getting this right is what pins down
-    // that the correction is applied through the net charges and nothing else.
-    let mut p = am1_rs::math::Vec3::zero();
-    for (atom, q) in molecular
-        .charges
+    // `p` is the molecule's whole AM1 dipole, 1.86 D: net charges **and** the s–p hybrid moments.
+    // Through 0.2.3 the lattice sum knew only the charges, and this coefficient was -10.6.
+    let p = molecular.dipole_debye / am1_rs::constants::AU_DIPOLE_TO_DEBYE;
+    //
+    // The nearest images are in the pair list, where charges interact by the softened kernel and
+    // not by `1/R`: `−η²/2R³` each, which is the same power, and `Σ Q_a Q_b η_ab² = 2 (Σ Q_a ρ_a)²`.
+    let soft: f64 = water_atoms()
         .iter()
-        .enumerate()
-        .map(|(i, q)| (Molecule::new(water_atoms()).atoms[i].position, *q))
-    {
-        p += atom * q;
-    }
-    let predicted =
-        -2.0 * std::f64::consts::PI * (p.norm() * p.norm()) / 3.0 * am1_rs::constants::AM1_EV;
+        .zip(&molecular.charges)
+        .map(|(a, q)| q * params.element(a.z).unwrap().rho0)
+        .sum();
+    let nearest = 6.0;
+    let predicted = (-2.0 * std::f64::consts::PI * (p.norm() * p.norm()) / 3.0
+        - 0.5 * nearest * soft * soft)
+        * am1_rs::constants::AM1_EV;
     let measured = scaled.iter().sum::<f64>() / scaled.len() as f64;
     eprintln!(
-        "    point-charge dipole {:.4} a.u.  =>  predicted -2*pi*|p|^2/3 = {predicted:.3} eV*Bohr^3, \
+        "    dipole {:.4} a.u.  =>  predicted {predicted:.3} eV*Bohr^3, \
          measured {measured:.3}",
         p.norm()
     );
     assert!(
-        (measured - predicted).abs() < 0.05 * predicted.abs(),
-        "the image-dipole coefficient is {measured:.3} eV*Bohr^3 but -2*pi*|p|^2/3 = {predicted:.3}"
+        (measured - predicted).abs() < 0.001 * predicted.abs(),
+        "the image-dipole coefficient is {measured:.3} eV*Bohr^3, not {predicted:.3}"
     );
 }
 
@@ -192,7 +193,18 @@ fn a_supercell_energy_is_twice_the_primitive_cell() {
     );
 
     let cutoff = 48.0;
-    let p = run_am1(&primitive, &params, &options(cutoff)).unwrap();
+    // Γ in the doubled cell is Γ and X in the original one, so that is what it has to match.
+    let p = run_pbc_scf(
+        &primitive,
+        &params,
+        &PbcOptions {
+            kmesh: KMesh::MonkhorstPack([2, 1, 1]),
+            realspace_cutoff: cutoff,
+            exchange_cutoff: options(cutoff).exchange_cutoff,
+            ..PbcOptions::default()
+        },
+    )
+    .unwrap();
     let s = run_am1(&supercell, &params, &options(cutoff)).unwrap();
     assert!(p.converged && s.converged);
 
@@ -202,22 +214,8 @@ fn a_supercell_energy_is_twice_the_primitive_cell() {
         "    primitive {:.9} eV, supercell/2 {per_cell:.9} eV, delta {d:+.3e}",
         p.total_ev
     );
-    // Worth printing, and worth understanding: the *components* disagree by hundreds of eV
-    // while the total agrees to 1e-5. A primitive cell and its supercell include different
-    // lattice translations, so each one's core-core sum and electron-core attraction are
-    // individually truncation-dependent — but both are driven by the same pair list, so the
-    // (Z_a − P_a)(Z_b − P_b) cancellation holds pair by pair and the residual cancels in the
-    // total. The upshot: for a periodic system the reported core-core and electronic
-    // components are not separately meaningful; the total is.
-    eprintln!(
-        "    core-core: primitive {:.6}, supercell/2 {:.6}, delta {:+.3e}  \
-         (components are truncation-dependent; only the total is not)",
-        p.core_ev,
-        s.core_ev / 2.0,
-        s.core_ev / 2.0 - p.core_ev
-    );
     assert!(
-        d.abs() < 1.0e-4,
+        d.abs() < 5.0e-5,
         "a supercell disagreed with its own primitive cell by {d:.3e} eV"
     );
 }

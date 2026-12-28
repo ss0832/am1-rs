@@ -9,54 +9,69 @@ convention throughout and covers both.
 from __future__ import annotations
 
 from . import native
+from .native import (
+    constants,
+    single_point,
+    gradient,
+    optimize,
+    frequencies,
+    hessian,
+    ir_spectrum,
+    dipole_derivatives,
+    orbital_response,
+    vibrations,
+    orbitals,
+    molden,
+    am1_bcc,
+    divide_conquer,
+    pbc_point,
+    pbc_optimize,
+    pbc_hessian,
+    phonons,
+    lo_to_frequencies,
+    dfpt,
+    born_charges,
+    polarizability,
+    dielectric,
+    dielectric_with_extent,
+    dielectric_function,
+    polarization,
+    polarization_difference,
+    finite_field,
+)
 
 __all__ = [
     "native",
+    "constants",
     "single_point",
     "gradient",
-    "pbc_point",
-    "divide_conquer",
-    "phonons",
     "optimize",
-    "pbc_optimize",
     "frequencies",
     "hessian",
-    "am1_bcc",
-    "orbitals",
-    "molden",
     "ir_spectrum",
     "dipole_derivatives",
     "orbital_response",
+    "vibrations",
+    "orbitals",
+    "molden",
+    "am1_bcc",
+    "divide_conquer",
+    "pbc_point",
+    "pbc_optimize",
     "pbc_hessian",
+    "phonons",
+    "lo_to_frequencies",
+    "dfpt",
     "born_charges",
+    "polarizability",
     "dielectric",
     "dielectric_with_extent",
-    "dfpt",
-    "lo_to_frequencies",
+    "dielectric_function",
+    "polarization",
+    "polarization_difference",
+    "finite_field",
     "__version__",
 ]
-
-single_point = native.single_point
-gradient = native.gradient
-pbc_point = native.pbc_point
-divide_conquer = native.divide_conquer
-phonons = native.phonons
-optimize = native.optimize
-pbc_optimize = native.pbc_optimize
-frequencies = native.frequencies
-hessian = native.hessian
-am1_bcc = native.am1_bcc
-orbitals = native.orbitals
-molden = native.molden
-ir_spectrum = native.ir_spectrum
-dipole_derivatives = native.dipole_derivatives
-orbital_response = native.orbital_response
-pbc_hessian = native.pbc_hessian
-born_charges = native.born_charges
-dielectric = native.dielectric
-dielectric_with_extent = native.dielectric_with_extent
-dfpt = native.dfpt
-lo_to_frequencies = native.lo_to_frequencies
 
 # Single source of truth: the version comes from the installed distribution metadata, which
 # maturin fills in from Cargo.toml. Keeping a literal here as well is how the three copies got

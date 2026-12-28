@@ -18,7 +18,7 @@ References: Yang, *Phys. Rev. Lett.* **66**, 1438 (1991); Yang & Lee, *J. Chem. 
 | Subsystem diagonalizations | **`O(N)`** | `diagonalization_work` (`Σ_α n_α³`) |
 | Two-centre **exchange** | **`O(N)`**, exactly | `exchange_work` |
 | Density-matrix storage | **`O(N)`** | `retained_density_blocks` |
-| **DIIS history** (the dominant memory term) | **`O(N)`** since 0.2.1 | `diis_pattern_elements` vs `dense_triangle_elements` |
+| **DIIS history** (the dominant memory term) | **`O(N)`** | `diis_pattern_elements` vs `dense_triangle_elements` |
 | Two-centre **Coulomb** | `O(N²)` — unchanged | `coulomb_work` |
 | Core–core repulsion | `O(N²)` — unchanged | — |
 
@@ -31,18 +31,15 @@ matter — it changes the answer. Reducing that sum below `O(N²)` needs a multi
 treatment of the long-range part.
 
 `multipole_cutoff` is the partial version of that: beyond the cutoff a pair's full
-Dewar–Sabelli–Klopman block collapses onto its monopole term, which keeps the interaction and
-simplifies only its *shape*. It lowers the prefactor by roughly a hundred; it does not touch the
-exponent.
+Dewar–Sabelli–Klopman block collapses onto its monopole term. The pair keeps its `1/R` interaction
+and loses the rest: dipoles, quadrupoles, exchange, resonance. That lowers the prefactor by roughly a
+hundred and does not touch the exponent. The cutoff has to be 12 Bohr or more, where the loss is
+some 0.01 eV per molecule; the energy makes a small step when a pair crosses it. It is for molecules only: under a cell the lattice sums already treat the far field, and
+`multipole_cutoff` is refused there.
 
-**A tree evaluation would remove the exponent, and was not built.** Measured first, on a
-1029-atom run with the far field on: `farfield:potential` is 0.5 % of the runtime, against 36 %
-for the subsystem diagonalizations. A monopole pair costs about ten flops and the loop is
-embarrassingly parallel, so an `O(N log N)` version would save half a percent — and would put an
-acceptance-angle discontinuity into the energy surface to do it. The `O(N²)` term does win
-eventually, but the crossover is around `10⁴–10⁵` atoms. This is precisely the trap the section
-below warns about, and `src/farfield.rs` records the measurement so the decision can be revisited
-against a number rather than re-argued.
+A tree would remove the exponent. `farfield::FarField::tree` is one, and divide-and-conquer does not use
+it: on a 1029-atom run the far field was 0.5 % of the time, and the acceptance angle of a tree makes
+the energy jump where an atom crosses it.
 
 The exchange, by contrast, becomes linear **exactly** rather than by approximation. The
 exchange contribution for a pair contracts against the density-matrix block connecting the two
@@ -163,20 +160,20 @@ to `1e-8` or better. `tests/divide_conquer.rs` checks −1, 0 and +1.
 ## Accuracy, and how to control it
 
 `buffer_radius` is the method's one physical parameter. It is the distance beyond which the
-density matrix is taken to vanish, and increasing it drives the answer monotonically to the full
-SCF. Measured on a 6-water chain:
+density matrix is taken to vanish, and increasing it drives the answer to the full SCF, though not
+monotonically in every case. Measured on a 6-water chain:
 
 | buffer (Bohr) | `ΔE` vs full SCF (eV) | `ΔE` per atom (eV) | max gradient error (eV/Bohr) |
 |---|---|---|---|
-| 6 | 4.9 × 10⁻² | 2.7 × 10⁻³ | 1.8 × 10⁻² |
-| 9 | 1.8 × 10⁻³ | 1.0 × 10⁻⁴ | 1.2 × 10⁻³ |
-| 12 | 1.5 × 10⁻⁴ | 8.3 × 10⁻⁶ | 1.8 × 10⁻⁴ |
-| 16 | 3.5 × 10⁻⁵ | 1.9 × 10⁻⁶ | — |
-| 22 | 6.9 × 10⁻⁹ | 3.8 × 10⁻¹⁰ | — |
-| 30 | 3.6 × 10⁻¹² | 2.0 × 10⁻¹³ | 6.5 × 10⁻⁹ |
+| 6 | 5.1 × 10⁻² | 2.8 × 10⁻³ | 1.8 × 10⁻² |
+| 9 | 3.2 × 10⁻³ | 1.8 × 10⁻⁴ | 1.2 × 10⁻³ |
+| 12 | 1.4 × 10⁻⁴ | 7.8 × 10⁻⁶ | 1.8 × 10⁻⁴ |
+| 16 | 2.1 × 10⁻⁵ | 1.2 × 10⁻⁶ | — |
+| 22 | 5.6 × 10⁻⁹ | 3.1 × 10⁻¹⁰ | — |
+| 30 | 1.8 × 10⁻¹² | 1.0 × 10⁻¹³ | 3.3 × 10⁻⁹ |
 
 With the buffer covering the whole molecule, divide-and-conquer reproduces the full SCF to
-**9 × 10⁻¹³ eV** and the full gradient to **6 × 10⁻⁹ eV/Bohr**. That limiting case is the
+**2 × 10⁻¹² eV** and the full gradient to **3 × 10⁻⁹ eV/Bohr**. That limiting case is the
 sharpest correctness test available, because any error in the projection, the common Fermi
 level or the assembly shows up there as a real disagreement rather than a small one.
 
@@ -197,6 +194,20 @@ and the table above measures it.
 
 The forces sum to zero to `8 × 10⁻¹⁵ eV/Bohr`, independent of buffer radius, because
 translational invariance does not depend on the density being variational.
+
+---
+
+## Open shells and small gaps
+
+As in the full SCF, a radical or a small-gap molecule has several self-consistent states, and the
+first one found is not always the lowest. With `search_states` (on by default) the SCF is started over
+from scrambled densities, and then with one electron moved at a time between the levels next to the
+gap; the lowest state wins. A system of up to 160 orbitals takes the state of the full SCF, which costs
+little there and searches harder. It is a search, not a proof. Turn it
+off for speed on a system whose gap is known to be wide; for a closed shell with a wide gap it costs
+nothing. Where the
+buffer takes in the whole system, the state is the one that the full SCF finds, with its own search,
+whatever this is set to.
 
 ---
 
@@ -234,7 +245,7 @@ it returns the full Γ SCF. Measured on a 6-molecule water chain (36.3 Bohr peri
 | 8 | 2.6 × 10⁻⁴ |
 | 12 | 5.2 × 10⁻⁴ |
 | 18 (= L/2) | 3.4 × 10⁻¹⁰ |
-| 26 | 6.4 × 10⁻¹² |
+| 26 | 3.6 × 10⁻¹² |
 
 So there is no point setting `buffer_radius` above `L/2`, and the convergence is **not
 monotone**: widening the buffer admits new density blocks whose errors have either sign, and a
@@ -242,14 +253,13 @@ smaller buffer can sit closer by cancellation. The table shows that happening be
 
 **Size consistency.** A supercell does not cost exactly `n ×` the primitive cell, and that is
 not divide-and-conquer's doing: a supercell at Γ *is* the primitive cell at several k points, so
-the Γ treatment carries a size inconsistency of its own — 2.1 × 10⁻² eV on the 4-vs-8 molecule
-water chain. Divide-and-conquer adds **2.4 × 10⁻⁴ eV** on top of that.
+the Γ treatment carries a size inconsistency of its own. On the 4-vs-8 molecule water chain it is
+below 10⁻³ eV, and divide-and-conquer adds **1.8 × 10⁻⁴ eV** on top of that.
 
 **Analytic stress** is available for a periodic run: `divide_conquer_stress`, matching a strain
-finite difference of the divide-and-conquer energy to 3.6 × 10⁻⁸ eV/Bohr³ at a saturating
-buffer. Components touching a non-periodic axis are exactly zero. Restricted only — an
-open-shell stress would need the spin-resolved pair virial, and is refused rather than
-approximated.
+finite difference of the divide-and-conquer energy to 10⁻⁷ eV/Bohr³ at a saturating
+buffer. Components touching a non-periodic axis are exactly zero. It covers open shells, with each
+spin's own exchange.
 
 Both the gradient and the stress are fixed-density (Hellmann–Feynman) expressions. The
 divide-and-conquer density is not variational, so the `(∂E/∂P)(∂P/∂·)` term does not vanish and
@@ -282,7 +292,7 @@ println!("{} eV in {} subsystems", result.total_ev, result.subsystems);
 if let Some(warning) = &result.small_gap_warning {
     eprintln!("{warning}");
 }
-let gradient = divide_conquer_gradient(&molecule, &params, &result)?;
+let gradient = divide_conquer_gradient(&molecule, &params, &Am1Options::default(), &result)?;
 ```
 
 ### Python
@@ -307,14 +317,15 @@ atoms.get_forces()
 
 ### Under a cell
 
-Since 0.2.1 both Python surfaces accept a periodic structure — pass `cell` and `pbc` to
+Both Python surfaces accept a periodic structure — pass `cell` and `pbc` to
 `native.divide_conquer`, or simply set `atoms.pbc` before `AM1(divide_conquer=True)`. The
 subsystem buffers are then built from the image-aware pair list, so a buffer wraps through the
 cell boundary rather than stopping at it.
 
-`exchange_cutoff` matters here and does not for a molecule: at Γ the two-centre exchange integral
-decays only as `1/R` while the density matrix does not decay at all, so the image sum needs the
-taper. `tests/dc_periodic.rs` checks convergence to the full periodic SCF as the buffer grows.
+At Γ the exchange is summed out to half the shortest lattice vector at most, whatever
+`exchange_cutoff` says, because the density matrix repeats in every cell; a cell so small that this
+would cut a chemical bond is refused. See [pbc.md](pbc.md#the-exchange-and-the-mesh).
+`tests/dc_periodic.rs` checks convergence to the full periodic SCF as the buffer grows.
 
 ```python
 r = am1_rs.divide_conquer(numbers, positions, cell=cell, pbc=[True] * 3, buffer_radius=14.0)
@@ -322,7 +333,7 @@ r = am1_rs.divide_conquer(numbers, positions, cell=cell, pbc=[True] * 3, buffer_
 
 ### From the command line
 
-Since 0.2.3, `--dc` on the `energy`, `gradient` and `optimize` modes, with `--dc-core N` (target
+`--dc` on the `energy`, `gradient` and `optimize` modes, with `--dc-core N` (target
 atoms per core region, 12) and `--dc-buffer R` (buffer radius in **Ångström**, 5.82); either of the
 latter implies `--dc`.
 
@@ -337,7 +348,7 @@ to avoid — and doing that silently is worse than saying so.
 
 ### Geometry optimization
 
-Since 0.2.3 the gradient drives an L-BFGS relaxation, so a structure too large for one full SCF can
+The gradient drives an L-BFGS relaxation, so a structure too large for one full SCF can
 be relaxed and not only measured: `optimize_divide_conquer` in Rust, `optimize=True` on
 `native.divide_conquer` (with `opt_max_iter` and `opt_gtol`), `--dc` on the CLI's `optimize`.
 
@@ -352,19 +363,17 @@ Two things about it that a single-point user does not have to think about:
   accumulates along a path, and the convergence in `buffer_radius` is not monotonic, so a *larger*
   buffer does not guarantee a closer minimum. Relax at two buffers before trusting a geometry.
 
-With Fermi filling the variational quantity is the free energy `E − TS`, and that is what the
-search descends. Whether the analytic force differentiates `E` or `E − TS` is **not settled by any
-test here**: `tests/dc_optimize.rs` finite-differences both on a water trimer and gets the same
-number to eight digits, because a 16 eV gap at `kt = 0.1 eV` leaves the entropy identically zero.
-The free energy is the safe choice — it is what a finite-temperature ensemble minimizes — but a
-partially occupied system would be needed to settle it, and there is none in the suite.
+With Fermi filling the variational quantity is the free energy `E − TS`, and that is what the search
+descends. The fixed-density gradient is its derivative, in the same limit in which it is the
+derivative of the energy for a sharp filling: the entropy term is what cancels the change of the
+occupations.
 
 ---
 
 ## Memory
 
-The subsystem solutions are small and transient. What used to dominate was the **DIIS history**,
-and since 0.2.1 it does not.
+The subsystem solutions are small and transient. What used to dominate was the **DIIS history**, and it
+no longer does.
 
 The history stores the density's own **sparsity pattern** rather than a dense packed triangle.
 That is exact, not an approximation: [`assemble_density`](#why-the-density-is-truncated-at-the-buffer-radius)
@@ -423,38 +432,9 @@ claims above are asserted on **counters** and not on a stopwatch: one run of thi
 produced an apparent full-SCF exponent of 0.90, which no cubic diagonalization can do. Give the
 machine to it — the timings are only as good as the quiet.
 
-**These figures predate the DIIS work described below and are therefore pessimistic** for the
-divide-and-conquer column. The table has not been re-run because it costs an hour of a quiet
-machine to be worth anything; the directly measured replacement is 1029 atoms, three runs each:
-**14.0–14.6 s before, 8.2–8.6 s after.**
-
-### Where the time actually went, and why it was invisible
-
-Phase timers (`AM1_TIMING=1`) said the largest phases at 1029 atoms were the Fock build and the
-diagonalization. They also summed to 8.8 s of a 16.1 s run, and the missing 7.3 s was the largest
-single item in the calculation. It sat *between* the timers — in the DIIS, which had none.
-
-The cost was `extrapolate` rebuilding the whole B matrix on every iteration: all `n²` ordered
-pairs, both triangles of a symmetric matrix, of a quantity that cannot change. `⟨rᵢ, rⱼ⟩` depends
-only on two residuals already in the history, and a residual is never modified after it is pushed.
-At 1029 atoms a packed residual is 16.9 MB, so a depth-8 history meant 64 dot products over
-2 × 16.9 MB — 2.2 GB of memory traffic per SCF iteration, for numbers already computed.
-
-Now the new residual's row is computed once on `push` and cached, which turns 64 dot products per
-iteration into at most 8. Three smaller things went with it: `residual_dot` became a flat
-`2·(packed dot) − (diagonal dot)` that vectorizes, instead of a nested row walk carrying an index;
-`pack` copies contiguous row runs (`Matrix` is row-major, so the packed triangle of a row *is* a
-contiguous run) instead of walking `nao²` through a 2D index; and the extrapolated density is
-accumulated in packed form and expanded once, rather than scattered into `nao²` once per history
-entry.
-
-The iteration count is unchanged, which is the check that matters: a cached value that changed the
-convergence path would be a cached value that was wrong.
-
-The lesson generalizes past this module. An untimed region is not a small one — it is an unmeasured
-one, and the profile's own arithmetic (phases summing to less than the total) is what says so.
-Note also that the timing report sums **thread**-seconds: a phase on sixteen threads reports about
-sixteen times its wall clock, so the best-parallelized phase looks like the worst one.
+These timings were taken with 0.2.x and have not been repeated for this release; take the shape from
+them, not the seconds. `AM1_TIMING=1` prints where a run spends its time. The report sums
+**thread**-seconds, so a phase on sixteen threads shows about sixteen times its wall clock.
 
 ### A trap worth knowing about, if you build your own benchmark
 

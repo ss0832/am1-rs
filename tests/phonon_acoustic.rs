@@ -20,7 +20,7 @@ use am1_rs::pbc::phonon::ForceConstants;
 use am1_rs::pbc::KPoint;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// The tolerances `native.phonons` ships with, not tighter ones.
 ///
@@ -200,7 +200,11 @@ fn check(label: &str, molecule: Molecule, supercell: [usize; 3]) {
 
     // Three acoustic modes, whatever the periodicity: a rigid translation in any Cartesian
     // direction costs no energy, and a slab translated normal to itself is still that slab.
-    let acoustic = &freqs[..3];
+    // The three nearest zero, not the three lowest: a chain held straight at a geometry that is
+    // not its minimum has imaginary optical modes below them.
+    let mut acoustic = freqs.clone();
+    acoustic.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let acoustic = &acoustic[..3];
     let worst = acoustic.iter().fold(0.0_f64, |m, f| m.max(f.abs()));
     assert!(
         worst < 1.0,
@@ -235,6 +239,20 @@ fn a_chain_has_three_acoustic_modes_at_gamma() {
 #[test]
 fn a_sheet_has_three_acoustic_modes_at_gamma() {
     check("graphene", graphene(), [2, 2, 1]);
+}
+
+/// A 2x2 supercell of graphene at one k point has a bond-alternating state 4 meV per cell below the
+/// symmetric one. The force constants are wanted of the symmetric one, and come with a flag that
+/// says it is a saddle point. Without `check_stability` turned off, the response refuses it.
+#[test]
+fn a_symmetric_state_that_is_a_saddle_point_is_labelled() {
+    let params = Am1Parameters::standard().unwrap();
+    let sheet =
+        ForceConstants::from_supercell(&graphene(), &params, &options(), [2, 2, 1]).unwrap();
+    assert!(!sheet.reference_stable);
+    let chain =
+        ForceConstants::from_supercell(&hydrogen_chain(), &params, &options(), [1, 1, 3]).unwrap();
+    assert!(chain.reference_stable);
 }
 
 /// **DFPT has to satisfy the same rule**, and until 0.2.3 it did not impose it at all.

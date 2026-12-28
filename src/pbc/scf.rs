@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use crate::basis::Basis;
 use crate::error::{Am1Error, Result};
-use crate::fermi::{fill, Filling, Level};
+use crate::fermi::Filling;
 use crate::hamiltonian::{exchange_taper, PairIntegral};
 use crate::integrals::pair_two_electron;
 use crate::lattice::{ImageOffset, Lattice};
@@ -49,8 +49,9 @@ use crate::linalg::Matrix;
 use crate::neighbors::NeighborList;
 use crate::overlap::diatom_overlap;
 use crate::params::Am1Parameters;
-use crate::pbc::complex::{hermitian_eigen, CMatrix};
+use crate::pbc::complex::CMatrix;
 use crate::pbc::kpoints::{KMesh, KPoint};
+use crate::pbc::scf_loop::{Controls, Cycle, Outcome};
 use crate::system::Molecule;
 
 /// Controls for a periodic calculation.
@@ -76,6 +77,21 @@ pub struct PbcOptions {
     /// all. With a converged k-mesh `P(0,T)` decays on its own and this is a screening
     /// threshold; at Γ-only it is a genuine approximation standing in for that decay.
     pub exchange_cutoff: Option<f64>,
+    /// Never let the exchange reach past half the distance over which the sampled density matrix
+    /// repeats (default on). On a k-mesh the repeat is the mesh times the cell.
+    ///
+    /// NDDO's two-centre exchange integral decays only as `1/R`, and a density matrix sampled on
+    /// `N` k points repeats every `N` cells instead of decaying, so beyond that distance the same
+    /// element is counted again. The error is not small: one water molecule in a 6 angstrom cube
+    /// at Γ came out 138 eV too low before this limit existed. The limit is
+    /// `min(exchange_cutoff, L/2)` with `L` the shortest repeat; a mesh whose limit would cut
+    /// through a chemical bond is refused with an error naming the k-points needed.
+    ///
+    /// Forces, stresses and response properties are derivatives **at the resulting cutoff**. The
+    /// optimizers hold it while they descend and settle it anew when the cell has changed.
+    ///
+    /// Turn this off only to study the unlimited sum.
+    pub limit_exchange_to_mesh: bool,
     /// Sum the long-range monopole electrostatics by Ewald summation. See [crate::scf::Am1Options::ewald].
     pub ewald: bool,
     /// Add the analytic Klopman–Ohno `R⁻³` tail beyond the real-space cutoff.
@@ -87,7 +103,7 @@ pub struct PbcOptions {
     ///
     /// On by default, and kept as a switch so the drift it removes can be *measured* rather than
     /// asserted — `tests/pbc_klopman_ohno_tail.rs` sweeps the cutoff both ways. See
-    /// [`crate::pbc::ewald::LongRangeMonopole::with_klopman_ohno_tail`].
+    /// `src/pbc/tail.rs`.
     pub klopman_ohno_tail: bool,
     /// Electronic temperature (eV) for Fermi–Dirac filling. Zero selects sharp aufbau, which
     /// is only appropriate for a gapped system with a converged mesh.
@@ -96,41 +112,23 @@ pub struct PbcOptions {
     pub max_scf: usize,
     pub e_tol: f64,
     pub p_tol: f64,
-    /// Linear mixing fraction for the real-space density blocks, and the relaxation the DIIS
-    /// extrapolation carries.
+    /// The fraction of the new Fock matrix taken at each pass when [`Self::diis_history`] is
+    /// below two. With DIIS, which is the default, nothing is mixed by a fixed fraction and this
+    /// has no effect.
     pub mixing: f64,
-    /// How many previous densities the Pulay (DIIS) mixer keeps. `0` or `1` disables it and
-    /// leaves plain linear mixing, which is what every release through 0.2.2 did.
+    /// How many passes the SCF remembers for DIIS. `0` or `1` leaves plain linear mixing.
     ///
-    /// Through 0.2.2 the periodic SCF had **no convergence acceleration at all** while the
-    /// molecular one had A-DIIS→CDIIS, and the gap did not show on the systems the tests covered:
-    /// a hydrogen fluoride slab is stiff and reaches `1e-10` in about 140 linear passes. A
-    /// molecular-crystal slab is not. Measured on a 2D methane lattice at 9 Å with a 4×4 mesh —
-    /// a closed-shell insulator with a 9 eV gap, about as easy as a periodic system gets — plain
-    /// mixing was still 1e-8 from converged after **800** iterations, and the energy it stopped
-    /// at was wrong by 1e-4 eV. The failing mode is long-wavelength charge sloshing between
-    /// cells, whose linear convergence rate approaches 1 as the lattice loosens, which is why a
-    /// tighter `p_tol` did not help and a **looser** one only stopped the loop earlier at a worse
-    /// answer.
-    ///
-    /// Memory is `2 × depth` copies of the real-space density: for a large cell this is the
-    /// dominant allocation of the run, the same way `dc:diis` is in divide-and-conquer. Lower it
-    /// before lowering anything else if a run is tight on memory.
+    /// Memory is `2 × depth` complex matrices per k point. Lower it before lowering anything
+    /// else if a run is tight on memory.
     pub diis_history: usize,
-    /// Run the multi-stage fallback when plain Pulay mixing is not converging. Default `true`.
+    /// Fall back to direct minimization, or to optimal damping for partly filled bands, when DIIS
+    /// stops making progress. Default `true`.
     ///
-    /// See [`ScfFallback`] for what the stages are, when each fires, and what the result carries
-    /// back about which of them ran. Setting this to `false` gives the fixed pipeline releases
-    /// through 0.2.2 had: superposition of atomic densities, then Pulay mixing, then the
-    /// iteration limit.
+    /// See [`crate::pbc::scf_loop`] and [`ScfFallback`], which says whether it was needed.
     pub adaptive: bool,
-    /// Engage Kerker preconditioning from the first iteration, at this `κ` (eV⁻¹).
-    ///
-    /// `0.0`, the default, leaves it to [`Self::adaptive`] to switch on when the residual starts
-    /// growing. Set it explicitly for a system already known to slosh, to skip the iterations the
-    /// controller spends discovering that. See [`crate::pbc::kerker`] for what `κ` means and why
-    /// it is not the plane-wave `q₀`.
-    pub kerker_kappa: f64,
+    /// Examine the converged state, and go on to a lower one if it is a saddle point. Default
+    /// `true`; it costs nothing for a closed shell with a wide gap. See [`PbcResult::stable`].
+    pub check_stability: bool,
     /// Iteration cap for the k-point CPHF behind a periodic analytic Hessian.
     ///
     /// Was a private constant through 0.2.2. Separate from [`Self::max_scf`] because the response
@@ -163,6 +161,12 @@ pub struct PbcOptions {
     pub multiplicity: usize,
     /// Force the unrestricted path even for a closed shell.
     pub unrestricted: bool,
+    /// Accept an odd number of electrons per cell with [`Self::multiplicity`] 1. Default `false`.
+    ///
+    /// The one unpaired electron is then spread, half of each spin, over a half-filled band. That
+    /// is a metal; for a cell holding a radical it is a state several eV too high, and through
+    /// 0.2.3 it was returned for one without a word.
+    pub allow_odd_electrons: bool,
     /// Uniform external electric field, in eV per (e·Bohr), or `None`.
     ///
     /// **Must be orthogonal to every periodic lattice vector** — normal to a slab, transverse to a
@@ -178,6 +182,53 @@ pub struct PbcOptions {
 }
 
 impl PbcOptions {
+    /// Refuse settings no calculation can be run with.
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("e_tol", Some(self.e_tol)),
+            ("p_tol", Some(self.p_tol)),
+            ("cphf_tol", Some(self.cphf_tol)),
+            ("realspace_cutoff", Some(self.realspace_cutoff)),
+            ("exchange_cutoff", self.exchange_cutoff),
+        ] {
+            if let Some(v) = value.filter(|v| !(v.is_finite() && *v > 0.0)) {
+                return Err(Am1Error::InvalidInput(format!(
+                    "{name} must be a positive, finite number, got {v}"
+                )));
+            }
+        }
+        if !(self.smearing_ev >= 0.0 && self.smearing_ev.is_finite()) {
+            return Err(Am1Error::InvalidInput(format!(
+                "smearing_ev must be zero or a positive energy, got {}",
+                self.smearing_ev
+            )));
+        }
+        if !self.charge.is_finite() {
+            return Err(Am1Error::InvalidInput(format!(
+                "the charge must be finite, got {}",
+                self.charge
+            )));
+        }
+        if !(self.mixing > 0.0 && self.mixing <= 1.0) {
+            return Err(Am1Error::InvalidInput(format!(
+                "mixing is the fraction taken of the new Fock matrix, between 0 and 1, got {}",
+                self.mixing
+            )));
+        }
+        if self.max_scf == 0 {
+            return Err(Am1Error::InvalidInput("max_scf must be at least 1".into()));
+        }
+        if self
+            .electric_field
+            .is_some_and(|f| f.to_array().iter().any(|v| !v.is_finite()))
+        {
+            return Err(Am1Error::InvalidInput(
+                "the electric field must be finite".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The k points this configuration actually samples: the explicit list if there is one,
     /// otherwise the resolved mesh.
     ///
@@ -190,8 +241,25 @@ impl PbcOptions {
                     "the explicit k-point list is empty".into(),
                 ));
             }
+            for k in points {
+                let finite = k.fractional.iter().all(|x| x.is_finite());
+                if !(finite && k.weight > 0.0 && k.weight.is_finite()) {
+                    return Err(Am1Error::InvalidInput(format!(
+                        "a k point needs finite coordinates and a positive weight, got {:?} with \
+                         weight {}",
+                        k.fractional, k.weight
+                    )));
+                }
+                let along_vacuum = (0..3).find(|&i| !cell.periodic[i] && k.fractional[i] != 0.0);
+                if let Some(axis) = along_vacuum {
+                    return Err(Am1Error::InvalidInput(format!(
+                        "k point {:?} has a component along axis {axis}, which is not periodic",
+                        k.fractional
+                    )));
+                }
+            }
             let total: f64 = points.iter().map(|k| k.weight).sum();
-            if (total - 1.0).abs() > 1.0e-12 {
+            if (total - 1.0).abs() > crate::pbc::kpoints::WEIGHT_TOL {
                 return Err(Am1Error::InvalidInput(format!(
                     "explicit k-point weights must sum to 1, they sum to {total}"
                 )));
@@ -337,7 +405,7 @@ fn dot_slices(a: &[f64], b: &[f64]) -> f64 {
 ///
 /// Split out so the incremental and the from-scratch paths share the scaling, the ridge and the
 /// bordered solve rather than each carrying a copy of them.
-fn pulay_from_gram(gram: &[Vec<f64>]) -> Option<Vec<f64>> {
+pub(crate) fn pulay_from_gram(gram: &[Vec<f64>]) -> Option<Vec<f64>> {
     let n = gram.len();
     if n < 2 {
         return None;
@@ -380,6 +448,7 @@ impl Default for PbcOptions {
             fold_time_reversal: true,
             realspace_cutoff: 40.0,
             exchange_cutoff: Some(20.0),
+            limit_exchange_to_mesh: true,
             ewald: true,
             klopman_ohno_tail: true,
             smearing_ev: 0.05,
@@ -390,13 +459,14 @@ impl Default for PbcOptions {
             mixing: 0.3,
             diis_history: 8,
             adaptive: true,
-            kerker_kappa: 0.0,
+            check_stability: true,
             // The values these were as private constants in pbc::hessian.
             cphf_max_iter: 200,
             cphf_tol: 1.0e-8,
             require_integer_occupations: true,
             multiplicity: 1,
             unrestricted: false,
+            allow_odd_electrons: false,
             electric_field: None,
         }
     }
@@ -596,6 +666,10 @@ pub struct PbcResult {
     pub spin_density: Option<RealSpaceBlocks>,
     /// True when the unrestricted path was used.
     pub unrestricted: bool,
+    /// `Some(true)`: a minimum with respect to every lattice-periodic change of the bands.
+    /// `Some(false)`: a lower state exists that the solver could not reach. `None`: not examined,
+    /// because it was not asked for, bands are partly filled, or the SCF did not converge.
+    pub stable: Option<bool>,
     pub electronic_ev: f64,
     pub core_ev: f64,
     pub total_ev: f64,
@@ -607,9 +681,11 @@ pub struct PbcResult {
     pub entropy_ev: f64,
     pub charges: Vec<f64>,
     pub k_points: usize,
+    /// Passes of the run that led here. Other starts that were tried are not counted.
     pub iterations: usize,
     pub converged: bool,
-    /// Largest `|S_μν(0,T)|` over `T ≠ 0`, a check on the orthonormal-basis assumption.
+    /// The largest overlap of an orbital of any atom with one of the atom's own periodic images. It
+    /// says how far the cell is from one whose copies are separate atoms.
     pub max_image_overlap: f64,
     /// Set when the cell carries a net charge. See [`PbcResult::charged_cell_warning`].
     pub charged_cell_warning: Option<String>,
@@ -617,108 +693,33 @@ pub struct PbcResult {
     pub fallback: ScfFallback,
 }
 
-/// What the adaptive SCF fallback did, carried on the result so a number knows its provenance.
+/// What the SCF had to resort to; all zero for a run that converged the ordinary way.
 ///
-/// # The pipeline
-///
-/// A single mixing scheme cannot converge every system, and the failure modes are distinguishable
-/// from the residual trace alone, so the controller watches it and switches:
-///
-/// ```text
-/// superposition of atomic densities
-///   └─ Pulay/DIIS on the real-space blocks, linear mixing 0.3
-///        ├─ residual falling steadily .......... converged
-///        ├─ residual growing or oscillating .... Kerker preconditioning, mixing → 0.1,
-///        │                                       DIIS history discarded
-///        └─ residual decaying at ratio > 0.99 .. raise the electronic temperature,
-///                                                then anneal it back down
-/// ```
-///
-/// # Why the annealing matters
-///
-/// Raising the smearing changes the *fixed point*, not just the path to it: the converged energy
-/// of a system at 0.5 eV is not its energy at 0.05 eV. So the temperature is walked back to the
-/// requested one, and convergence is not accepted until it is there — a run that reports
-/// `converged` has converged at the smearing the caller asked for. [`Self::max_smearing_ev`]
-/// records how far up it had to go, which is worth reading: a system that needed 1 eV to move at
-/// all is telling you something about its Fermi surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// See [`crate::pbc::scf_loop`] for the strategies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScfFallback {
-    /// `κ` of the Kerker preconditioner if it was engaged, `0.0` if it never was.
-    pub kerker_kappa: f64,
-    /// The linear-mixing fraction in force when the loop ended.
-    pub final_mixing: f64,
-    /// The highest electronic temperature (eV) used at any point, `≥ options.smearing_ev`.
-    pub max_smearing_ev: f64,
-    /// How many times the DIIS history was discarded — by the weight guard or by the controller.
+    /// Fock matrices built in direct minimization.
+    pub minimized_passes: usize,
+    /// Passes made with optimal damping.
+    pub damped_passes: usize,
+    /// How many times the DIIS history was given up for it.
     pub diis_resets: usize,
+    /// Saddle points left for a lower state.
+    pub descents: usize,
 }
-
-/// Starting `κ` when the controller engages Kerker on its own, eV⁻¹.
-///
-/// Chosen so that a mode with the largest Coulomb eigenvalue a small cell produces — `γ` runs to
-/// a few tens of eV, since the on-site `G_ss` alone is 10–15 eV — is damped by roughly a factor
-/// of five, while a mode with `γ ≈ 1 eV` passes at 0.8. It is a starting point, not a tuned
-/// constant: the controller raises it if the residual is still growing after it engages.
-const KERKER_KAPPA_START: f64 = 0.2;
-
-/// Iterations the controller waits after a switch before judging again.
-///
-/// Long enough for the DIIS history to refill to a useful depth -- every switch discards it --
-/// and for the new configuration's decay rate to be measurable rather than transient.
-const COOLDOWN: usize = 20;
-
-/// How far the controller will raise the electronic temperature, eV, and how many times.
-///
-/// Capped because a raise is only worth making if it is annealed away again, and the walk back
-/// down costs iterations in proportion to how far up it went. Beyond a few tenths of an eV a
-/// system that still will not move is not going to be rescued by more.
-const MAX_SMEARING_EV: f64 = 1.0;
-const MAX_SMEARING_RAISES: usize = 3;
-
-/// Iterations to stay at a raised temperature before annealing regardless of progress.
-const ANNEAL_PATIENCE: usize = 40;
 
 /// The warning attached to any periodic result with a net charge.
 ///
-/// A charged cell has no converged total energy here, and the reason is structural rather than a
-/// tuning problem. Without a compensating background the monopole lattice sum `Σ_T Q²/|T|`
-/// diverges, and truncating it at `realspace_cutoff` leaves the answer growing without bound as
-/// that cutoff grows. Measured on a +1 water cell in an 8 Å cube: −331.2 eV at a 20 Bohr cutoff,
-/// −298.3 at 40, −137.2 at 90, **+72.2 at 130** — a divergence, tracking the `π Q² r_c² / V`
-/// the continuum estimate predicts, not a slow convergence.
+/// * **`ewald` off**: the monopole lattice sum `Σ_T Q²/|T|` diverges, so the energy grows with the
+///   cutoff.
+/// * **3D**: the tin-foil sum defines the energy. It is that of the cell in a neutralizing
+///   background, which interacts with its own images: it depends on the size of the cell.
+/// * **1D / 2D**: the placement of the background is a convention, and nothing in the SCF path
+///   chooses one, so the absolute energy is not defined.
 ///
-/// What *is* well defined, and is what the charge support is for: the electron count, the
-/// self-consistent density, the Mulliken charges (which sum to the formal charge), and the
-/// forces — which are consistent with the energy being differentiated, so dynamics conserves.
-/// Energy differences at fixed cell **and fixed cutoff** are meaningful. Absolute charged-cell
-/// energies, and any comparison across different cells or cutoffs, are not.
-///
-/// # Corrected in 0.2.2
-///
-/// This warning used to say that no compensating background is applied "because Ewald summation
-/// is not implemented", that the total energy is not converged, and it quoted a −331 eV to +72 eV
-/// swing across a range of real-space cutoffs. Ewald summation has been implemented since 0.2.0,
-/// in all three dimensionalities, and is on by default — those were the pre-Ewald numbers, and the
-/// text had outlived the version it described. It told users their converged 3D energies were
-/// meaningless.
-///
-/// What is true now differs by dimensionality, so the message does too:
-///
-/// * **3D**: the tin-foil Ewald sum defines the energy. `tests/charged_cell_warning.rs` measures
-///   a +1 water cell across a 6.5× range of cutoff and finds **0.197 eV** of drift with Ewald
-///   against **403 eV** without. The residual is the `R⁻³` Klopman–Ohno tail, which is still a
-///   real-space cutoff.
-/// * **1D / 2D**: the monopole channel is summed too, but the *neutralizing background* is where
-///   the difficulty is, and it is a convention rather than a calculation — a charged slab's energy
-///   depends on where the compensating sheet is placed, and a charged line's potential diverges
-///   logarithmically. `SheetConvention` and `AxisConvention` name the choices; nothing in the SCF
-///   path consults them for the net charge, so this code has not chosen one and the absolute
-///   energy is not defined. Densities, charges and forces are self-consistent and usable.
-///
-/// ASCII only: this reaches users through both CLIs, whose output has to encode under a cp932 or
-/// C locale. See the note in `src/bin/am1_rs.rs`.
-fn charged_cell_warning(charge: f64, n_periodic: usize, ewald: bool) -> Option<String> {
+/// The density, the charges and the forces are usable in every case. ASCII only: this reaches the
+/// command line, whose output has to encode under a cp932 or C locale.
+pub(crate) fn charged_cell_warning(charge: f64, n_periodic: usize, ewald: bool) -> Option<String> {
     if charge.abs() < 1.0e-9 {
         return None;
     }
@@ -735,22 +736,34 @@ fn charged_cell_warning(charge: f64, n_periodic: usize, ewald: bool) -> Option<S
     }
     Some(match n_periodic {
         3 => format!(
-            "{head}. The 3D Ewald sum applies the tin-foil neutralizing background, so the total \
-             energy IS defined and converged: the same +1 water cell moves 0.20 eV across a 6.5x \
-             range of realspace_cutoff, against 403 eV with `ewald` off. The residual is the R^-3 \
-             Klopman-Ohno tail, which is still a real-space cutoff, so quote energies at a stated \
-             cutoff and compare at the same one. See docs/pbc.md."
+            "{head}. The total energy is that of the cell in the neutralizing background of the \
+             tin-foil Ewald sum. It is converged, but the background and the periodic images are \
+             part of it: it changes with the size of the cell, as the inverse of its length, and \
+             is not the energy of an isolated ion. See docs/pbc.md."
         ),
         d => format!(
             "{head}, in {d}D. The monopole lattice sum is applied, but the neutralizing \
              background's placement is a CONVENTION this code has not chosen: a charged slab's \
              energy depends on where the compensating sheet sits, and a charged line's potential \
              diverges logarithmically. So the ABSOLUTE ENERGY IS NOT DEFINED here, and neither are \
-             comparisons across cells. The density, the Mulliken charges and the forces are \
-             self-consistent and usable, and so are energy differences at a fixed cell. See \
-             `SheetConvention` / `AxisConvention` and docs/pbc.md."
+             comparisons across cells, the stress and the equilibrium cell. The density, the \
+             Mulliken charges and the forces are self-consistent and usable, and so are energy \
+             differences at a fixed cell. See docs/pbc.md."
         ),
     })
+}
+
+/// The largest overlap between an orbital of one atom and one of another, over all mixtures of the
+/// orbitals of each, so that it does not depend on the axes: the largest singular value.
+fn largest_overlap(s: &[[f64; 4]; 4], n: usize) -> Result<f64> {
+    let mut squared = Matrix::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            squared[(i, j)] = (0..n).map(|k| s[k][i] * s[k][j]).sum();
+        }
+    }
+    let (values, _) = crate::linalg::symmetric_eigen(&squared)?;
+    Ok(values.last().copied().unwrap_or(0.0).max(0.0).sqrt())
 }
 
 impl PbcResult {
@@ -838,14 +851,17 @@ pub(crate) fn check_periodic_field(molecule: &Molecule, field: crate::math::Vec3
         return Ok(());
     };
     let along = cell.periodic_component(field);
+    let per_angstrom = crate::constants::ANGSTROM_TO_BOHR;
     if along.norm() > 1.0e-10 * field.norm().max(1.0) {
         return Err(Am1Error::InvalidInput(format!(
-            "the electric field has a component ({:.4}, {:.4}, {:.4}) along a periodic direction, \
-             where `F·R` is unbounded and the perturbation is not lattice-periodic. A field \
-             orthogonal to every lattice vector — normal to a slab, transverse to a chain — is \
-             supported. For the linear response along a periodic direction see \
-             `pbc::dielectric_tensor`.",
-            along.x, along.y, along.z
+            "the electric field has a component ({:.4}, {:.4}, {:.4}) V/angstrom along a periodic \
+             direction, where `F.R` is unbounded and the perturbation is not lattice-periodic. A field \
+             orthogonal to every lattice vector -- normal to a slab, transverse to a chain -- is \
+             supported. The linear response along a periodic direction is the \
+             polarizability of the cell (`polarizability` and `dielectric` in Python and Rust).",
+            along.x * per_angstrom,
+            along.y * per_angstrom,
+            along.z * per_angstrom
         )));
     }
     Ok(())
@@ -951,12 +967,8 @@ pub(crate) fn build_realspace_core(
         }
 
         // Resonance fills the T block and, for the mirror pair, the -T block.
-        if !offset.is_origin() {
-            for i in 0..na {
-                for j in 0..nb {
-                    max_image_overlap = max_image_overlap.max(s_block[i][j].abs());
-                }
-            }
+        if a == b && !offset.is_origin() {
+            max_image_overlap = max_image_overlap.max(largest_overlap(&s_block, na)?);
         }
         let beta = |elem: &crate::params::Am1Element, orb: u8| {
             if orb == 0 {
@@ -1027,7 +1039,7 @@ pub(crate) fn build_realspace_fock(
     basis: &Basis,
     molecule: &Molecule,
     params: &Am1Parameters,
-    long_range: Option<&Matrix>,
+    long_range: Option<&crate::pbc::ewald::LongRangeMonopole>,
 ) -> Result<RealSpaceBlocks> {
     let nao = basis.nao;
     let mut f = core.clone();
@@ -1039,12 +1051,12 @@ pub(crate) fn build_realspace_fock(
     // Long-range monopole correction. It is a shift on each atom's own diagonal and carries no
     // Bloch phase, so it belongs entirely to the `T = 0` block — the same `−V_a` the molecular
     // path applies in `crate::fock::build_fock_spin_with`.
-    if let Some(delta) = long_range {
+    if let Some(correction) = long_range {
         let v = crate::fock::long_range_potential_from_delta(
             molecule,
             basis,
             params,
-            delta,
+            &correction.delta,
             total_origin,
         )?;
         let origin = f.origin_mut()?;
@@ -1053,6 +1065,9 @@ pub(crate) fn build_realspace_fock(
             for k in 0..basis.atom_norb[a] {
                 origin[(off + k, off + k)] -= va;
             }
+        }
+        if let Some(surface) = &correction.surface {
+            surface.add_to_fock(origin, &surface.potentials(&surface.moments(total_origin)));
         }
     }
 
@@ -1223,6 +1238,8 @@ pub(crate) fn run_pbc_scf_with_k_terms(
     options: &PbcOptions,
     k_terms: Option<&[CMatrix]>,
 ) -> Result<PbcResult> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     crate::linalg::enable_parallelism();
     let cell: Lattice = molecule
         .cell
@@ -1240,16 +1257,9 @@ pub(crate) fn run_pbc_scf_with_k_terms(
     // quantity with no Bloch phase, so one matrix serves the whole mesh.
     let long_range = {
         let _t = crate::timing::Timer::start("pbc:ewald");
-        crate::pbc::ewald::LongRangeMonopole::for_molecule_with(
-            molecule,
-            options
-                .klopman_ohno_tail
-                .then_some((params, options.realspace_cutoff)),
-            &neighbors,
-            options.ewald,
-        )?
+        crate::pbc::hessian::long_range_correction(molecule, params, &basis, &neighbors, options)?
     };
-    let delta = long_range.as_ref().map(|(m, _)| &m.delta);
+    let delta = long_range.as_ref();
     let translations = cell.image_offsets(options.realspace_cutoff);
     let k_points = options.resolve_kpoints(&cell)?;
 
@@ -1271,9 +1281,9 @@ pub(crate) fn run_pbc_scf_with_k_terms(
         n_elec += params.element(atom.z)?.core_charge;
     }
     n_elec -= options.charge;
-    if n_elec < 0.0 {
+    if !(n_elec >= 0.0 && n_elec <= 2.0 * nao as f64) {
         return Err(Am1Error::InvalidInput(format!(
-            "charge {} leaves a negative electron count",
+            "charge {} leaves {n_elec} electrons for {nao} orbitals",
             options.charge
         )));
     }
@@ -1281,8 +1291,21 @@ pub(crate) fn run_pbc_scf_with_k_terms(
     // Spin channels. Restricted keeps one channel of capacity 2 per orbital; unrestricted
     // keeps two of capacity 1, each with its own electron count and its own Fermi level, which
     // is what fixing the multiplicity means.
-    let n_unpaired = options.multiplicity.saturating_sub(1) as f64;
-    let use_uhf = options.unrestricted || n_unpaired > 0.0;
+    if options.multiplicity == 0 {
+        return Err(Am1Error::InvalidInput(
+            "the spin multiplicity is 2S + 1, so at least 1".into(),
+        ));
+    }
+    let n_unpaired = (options.multiplicity - 1) as f64;
+    let odd = (n_elec - n_elec.round()).abs() < 1.0e-6 && n_elec.round() % 2.0 == 1.0;
+    if odd && n_unpaired == 0.0 && !options.allow_odd_electrons {
+        return Err(Am1Error::InvalidInput(format!(
+            "the cell has an odd number of electrons ({n_elec}), which multiplicity 1 cannot \
+             pair. Use multiplicity 2 for a radical, or double the cell; for a metal, whose \
+             highest band really is half filled, set `allow_odd_electrons`"
+        )));
+    }
+    let use_uhf = n_unpaired > 0.0 || (options.unrestricted && !odd);
     if use_uhf {
         let rounded = n_elec.round();
         if ((n_elec - n_unpaired) / 2.0).fract().abs() > 1.0e-6 && (rounded - n_elec).abs() < 1.0e-6
@@ -1323,553 +1346,56 @@ pub(crate) fn run_pbc_scf_with_k_terms(
         channels.push(d);
     }
 
-    // The electronic temperature actually in force, which the controller may raise above the
-    // requested one and then walk back down. `filling` is derived from it each pass.
-    let mut smearing = options.smearing_ev;
-    let mut fallback = ScfFallback {
-        final_mixing: options.mixing,
-        max_smearing_ev: options.smearing_ev,
-        ..Default::default()
+    let filling = if options.smearing_ev > 0.0 {
+        Filling::Fermi {
+            kt: options.smearing_ev,
+        }
+    } else {
+        Filling::Aufbau
     };
-    let mut mixing = options.mixing;
-    // Kerker is built lazily: the `nat × nat` solve is cheap, but on a system that converges
-    // without help it is work for nothing, and most do.
-    let mut kerker: Option<crate::pbc::kerker::Kerker> = None;
-    if options.kerker_kappa > 0.0 {
-        kerker = Some(crate::pbc::kerker::Kerker::new(
-            molecule,
-            params,
-            &pairs.pairs,
-            delta,
-            options.kerker_kappa,
-        )?);
-        fallback.kerker_kappa = options.kerker_kappa;
-    }
-    let origin_index = translations
-        .iter()
-        .position(|t| t.is_origin())
-        .ok_or_else(|| Am1Error::InvalidInput("the translation set has no origin".into()))?;
-    // The residual trace the controller's judgments are read off, and its state.
-    let mut dp_trace: Vec<f64> = Vec::new();
-    let mut cooldown = 0usize;
-    let mut smearing_raises = 0usize;
-    let mut hot_for = 0usize;
-    let mut dp_at_raise = f64::INFINITY;
-
-    let mut e_old = 0.0;
-    let mut converged = false;
-    let mut iterations = 0usize;
-    let mut band_energy = 0.0;
-    let mut fermi_energy = 0.0_f64;
-    let mut entropy = 0.0;
-    let mut electronic = 0.0;
-
-    // Pulay mixing state. The two scratch vectors are reused across iterations so that the
-    // flattening does not allocate on the critical path; `history` holds the `(input, residual)`
-    // pairs, and is the only thing here whose size grows with the depth.
-    let diis_depth = options.diis_history;
-    let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
-    let mut diis_input: Vec<f64> = Vec::new();
-    let mut diis_resid: Vec<f64> = Vec::new();
-
-    // `AM1_SCF_TRACE=1` prints `dE` and `dP` per iteration, which is the only way to tell a slow
-    // contraction from a stall from the outside — the difference that separates "raise `max_scf`"
-    // from "this will never converge". Same switch style as `AM1_TIMING`.
-    let trace = std::env::var("AM1_SCF_TRACE").is_ok_and(|v| v != "0");
-
-    // Set once the tolerances are met, to spend one further pass evaluating the energy at the
-    // **output** density instead of the mixed input. See where it is set for why that matters.
-    let mut final_pass = false;
-
-    for iter in 0..options.max_scf {
-        iterations = iter + 1;
-        // Derived here rather than hoisted: the controller can move smearing between passes.
-        let filling = if smearing > 0.0 {
-            Filling::Fermi { kt: smearing }
-        } else {
-            Filling::Aufbau
-        };
-
-        // Total on-site density drives the Coulomb terms for every channel.
-        let mut total_origin = Matrix::zeros(nao, nao);
-        for ch in &channels {
-            let o = ch.origin()?;
-            for (t, v) in total_origin.as_mut_slice().iter_mut().zip(o.as_slice()) {
-                *t += *v;
-            }
-        }
-
-        let mut focks = Vec::with_capacity(channels.len());
-        let mut new_channels = Vec::with_capacity(channels.len());
-        band_energy = 0.0;
-        entropy = 0.0;
-        fermi_energy = f64::NEG_INFINITY;
-
-        for (ci, spin_density) in channels.iter().enumerate() {
-            let spin_scale = if use_uhf { 1.0 } else { 0.5 };
-            let fock = {
-                let _t = crate::timing::Timer::start("pbc:fock");
-                build_realspace_fock(
-                    &core,
-                    &pairs,
-                    &total_origin,
-                    spin_density,
-                    spin_scale,
-                    &basis,
-                    molecule,
-                    params,
-                    delta,
-                )?
-            };
-
-            // Diagonalize at every k; one Fermi level across the whole zone for this channel.
-            let mut eigen = Vec::with_capacity(k_points.len());
-            let mut levels = Vec::with_capacity(k_points.len() * nao);
-            // The whole mesh at once — see `bloch_sum_all` for why this is not a loop.
-            let mut hks = {
-                let _t = crate::timing::Timer::start("pbc:bloch");
-                fock.bloch_sum_all(&k_points)
-            };
-            for (kidx, kp) in k_points.iter().enumerate() {
-                let mut hk = std::mem::replace(&mut hks[kidx], CMatrix::zeros(0));
-                if let Some(extra) = k_terms {
-                    let add = extra.get(kidx).ok_or_else(|| {
-                        Am1Error::InvalidInput(
-                            "the k-resolved extra term has fewer entries than there are k points"
-                                .into(),
-                        )
-                    })?;
-                    for i in 0..nao {
-                        for j in 0..nao {
-                            let (r, m) = add.get(i, j);
-                            hk.re[(i, j)] += r;
-                            hk.im[(i, j)] += m;
-                        }
-                    }
-                }
-                let e = {
-                    let _t = crate::timing::Timer::start("pbc:eigen");
-                    hermitian_eigen(&hk)?
-                };
-                for &value in &e.values {
-                    levels.push(Level {
-                        energy: value,
-                        weight: channel_capacity * kp.weight,
-                    });
-                }
-                eigen.push(e);
-            }
-
-            let occ = {
-                let _t = crate::timing::Timer::start("pbc:fill");
-                fill(&levels, channel_electrons[ci], filling)?
-            };
-            band_energy += occ.band_energy;
-            entropy += occ.ts;
-            // An empty channel has no meaningful chemical potential, so it must not be allowed
-            // to set the reported one. With a fixed multiplicity the two channels genuinely
-            // have separate Fermi levels; what is reported is the highest among the channels
-            // that actually hold electrons.
-            //
-            // The accumulator starts at `−∞`, not at zero. Folding `max` from zero silently
-            // clamps the reported chemical potential to zero for **every bound system** — a
-            // Fermi level is a few eV *below* vacuum, so `max(0, −8.5)` is 0 — and that is what
-            // 0.2.2 reported, through `PbcResult::fermi_energy_ev`, `native.pbc_point` and
-            // `Calculator.results["fermi_energy"]` alike. It did not show because the only test
-            // that looked at it used a half-filled band and printed rather than asserted.
-            if channel_electrons[ci] > 1.0e-12 {
-                fermi_energy = if fermi_energy.is_finite() {
-                    fermi_energy.max(occ.fermi_energy)
-                } else {
-                    occ.fermi_energy
-                };
-            }
-
-            let mut new_density = RealSpaceBlocks::zeros(&translations, nao);
-            for (ki, kp) in k_points.iter().enumerate() {
-                let e = &eigen[ki];
-                // `P(k)_{μν} = Σ_i f_i c_{μi} conj(c_{νi})`, i.e. `(C diag(f)) C†`.
-                //
-                // Two things matter here, and the scalar triple loop this replaces had neither.
-                //
-                // **Only the filled levels are gathered.** The sum runs over orbitals with
-                // `f_i ≠ 0` — `n_occ` of them for a gapped system, plus whatever smearing adds —
-                // so the products are `nao² · n_occ` rather than `nao³`. The old loop visited
-                // every `i` and `continue`d, which skipped the arithmetic but not the traversal.
-                //
-                // **The products go to the blocked kernel.** This runs once per k point per SCF
-                // iteration, on the critical path, and a hand-written `nao³` nest through 2D
-                // indexing leaves most of the machine idle — the same rewrite on
-                // `pbc::hessian::project_ov` measured 29x at `nao = 32` and 362x at `nao = 128`.
-                //
-                // Complex, from real blocks: `(W_r + iW_i)(C_r − iC_i)ᵀ`
-                // `= (W_r C_rᵀ + W_i C_iᵀ) + i(W_i C_rᵀ − W_r C_iᵀ)`.
-                let filled: Vec<usize> = (0..nao)
-                    .filter(|&i| {
-                        (occ.fractions[ki * nao + i] * channel_capacity * kp.weight).abs() > 1.0e-16
-                    })
-                    .collect();
-                let (mut wr, mut wi) = (
-                    Matrix::zeros(nao, filled.len()),
-                    Matrix::zeros(nao, filled.len()),
-                );
-                let (mut cr, mut ci) = (
-                    Matrix::zeros(nao, filled.len()),
-                    Matrix::zeros(nao, filled.len()),
-                );
-                for (col, &i) in filled.iter().enumerate() {
-                    let f = occ.fractions[ki * nao + i] * channel_capacity * kp.weight;
-                    for mu in 0..nao {
-                        let (ar, ai) = (e.vectors_re[(mu, i)], e.vectors_im[(mu, i)]);
-                        cr[(mu, col)] = ar;
-                        ci[(mu, col)] = ai;
-                        wr[(mu, col)] = f * ar;
-                        wi[(mu, col)] = f * ai;
-                    }
-                }
-                let mut pk_re = wr.matmul_transpose(&cr);
-                wi.matmul_transpose_acc(&ci, &mut pk_re, 1.0);
-                let mut pk_im = wi.matmul_transpose(&cr);
-                wr.matmul_transpose_acc(&ci, &mut pk_im, -1.0);
-                let pk = CMatrix {
-                    n: nao,
-                    re: pk_re,
-                    im: pk_im,
-                };
-                // P(0,T) += e^{-ik·T} P(k); the weight is already folded into f.
-                for (ti, t) in translations.iter().enumerate() {
-                    let (c, s) = kp.phase(*t);
-                    let block = &mut new_density.blocks[ti];
-                    for mu in 0..nao {
-                        for nu in 0..nao {
-                            block[(mu, nu)] += c * pk.re[(mu, nu)] + s * pk.im[(mu, nu)];
-                        }
-                    }
-                }
-            }
-
-            focks.push(fock);
-            new_channels.push(new_density);
-        }
-
-        // The fixed-point residual `P_out − P_in`, flattened once for both the convergence test
-        // and the mixer below.
-        let mut dp = 0.0_f64;
-        diis_input.clear();
-        diis_resid.clear();
-        for (old_ch, new_ch) in channels.iter().zip(&new_channels) {
-            for (old, new) in old_ch.blocks.iter().zip(&new_ch.blocks) {
-                for (o, n) in old.as_slice().iter().zip(new.as_slice()) {
-                    let r = *n - *o;
-                    dp = dp.max(r.abs());
-                    diis_input.push(*o);
-                    diis_resid.push(r);
-                }
-            }
-        }
-
-        // Energy per cell: 1/2 sum_sigma sum_T P_sigma(0,T) . [H(0,T) + F_sigma(0,T)].
-        //
-        // **Before the mixing**, so that the `P` contracted here is the one `F` was built from.
-        // Through 0.2.2 this block sat after the mix, which made the reported energy
-        // `½Tr[P_mixed(H + F(P_in))]` — the energy of no density at all, and inconsistent with
-        // the `total_origin` above, which is built from `P_in`. At the fixed point the three
-        // agree, so the converged number was right; what it corrupted was `de`, which is half of
-        // the convergence test. It measured the mixer as much as the iteration.
-        //
-        // The convergence test moved with it, so a run that stops here returns `channels` still
-        // holding the density this energy belongs to. Mixing first and *then* declaring success
-        // returned a density one step past the reported energy — within `p_tol`, so harmless, but
-        // it meant the two outputs did not describe the same state.
-        electronic = 0.0;
-        for (ch, fock) in channels.iter().zip(&focks) {
-            let mut sum = core.clone();
-            for (block, fb) in sum.blocks.iter_mut().zip(&fock.blocks) {
-                for (b, f) in block.as_mut_slice().iter_mut().zip(fb.as_slice()) {
-                    *b += *f;
-                }
-            }
-            electronic += 0.5 * ch.contract(&sum);
-        }
-        // The `+½ Σ_a Z_a V_a` that pairs with the `−V_a` Fock shift — see
-        // `crate::fock::long_range_potential` for why the correction takes this form.
-        if let Some(d) = delta {
-            let v = crate::fock::long_range_potential_from_delta(
-                molecule,
-                &basis,
-                params,
-                d,
-                &total_origin,
-            )?;
-            electronic += crate::fock::long_range_energy_from_potential(molecule, params, &v)?;
-        }
-        let de = (electronic - e_old).abs();
-        e_old = electronic;
-
-        if final_pass {
-            break;
-        }
-        // Only at the temperature that was asked for. A run held at a raised smearing is
-        // converged to a *different* fixed point, and reporting that as success would return the
-        // energy of a system at an electronic temperature the caller never chose.
-        let at_target_smearing = (smearing - options.smearing_ev).abs() < 1.0e-12;
-        let tolerances_met = iter > 0 && de < options.e_tol && dp < options.p_tol;
-        if tolerances_met && !at_target_smearing {
-            // Converged, but at a temperature the controller raised and the caller did not ask
-            // for. Drop straight to the requested one and carry on from the density just found:
-            // it is a far better starting guess for the cold problem than anything else
-            // available, and this is the whole point of having raised the temperature.
-            //
-            // Straight down rather than by halving. The gradual walk is for when the residual is
-            // still large and the fixed point has to be tracked; here it is `1e-10`, and a ladder
-            // of halvings towards a target of zero never arrives — measured, on this exact BN
-            // cell, sitting at 0.037 eV with `dP = 5e-11` and the loop reporting failure.
-            if trace {
-                eprintln!(
-                    "[am1 pbc scf] converged at kT {smearing:.3} eV; restarting at the requested \
-                     {:.3} eV",
-                    options.smearing_ev
-                );
-            }
-            smearing = options.smearing_ev;
-            for (ch, new_ch) in channels.iter_mut().zip(&new_channels) {
-                for (block, nb) in ch.blocks.iter_mut().zip(&new_ch.blocks) {
-                    block.as_mut_slice().copy_from_slice(nb.as_slice());
-                }
-            }
-            history.clear();
-            fallback.diis_resets += 1;
-            dp_trace.clear();
-            cooldown = COOLDOWN;
-            e_old = 0.0;
-            continue;
-        }
-        if tolerances_met {
-            converged = true;
-            // Take the **output** density and spend one more pass on it.
-            //
-            // `E[P] = ½Tr[P(H + F(P))]` is stationary only on the idempotent manifold, and the
-            // mixed input is not on it — a Pulay step is a signed combination of past densities,
-            // so it can sit further off idempotency than its distance to the fixed point suggests.
-            // Evaluating there leaves a **first-order** error, which is invisible in the energy
-            // itself and shows up in anything differenced: a finite-difference gradient on a water
-            // dimer was 1.2e-6 eV/Bohr from the analytic one, against 3.5e-7 for plain mixing at
-            // the same stated tolerance. The extra pass is one Fock build in about twenty-five,
-            // and it makes the returned energy the variational energy of the returned density.
-            for (ch, new_ch) in channels.iter_mut().zip(&new_channels) {
-                for (block, nb) in ch.blocks.iter_mut().zip(&new_ch.blocks) {
-                    block.as_mut_slice().copy_from_slice(nb.as_slice());
-                }
-            }
-            final_pass = true;
-            continue;
-        }
-        if trace {
-            eprintln!(
-                "[am1 pbc scf] iter {iterations:4}  E {electronic:.12}  dE {de:.3e}  dP {dp:.3e}  \
-                 mix {mixing:.2}  kT {smearing:.3}  kerker {:.2}  diis {}",
-                fallback.kerker_kappa,
-                history.len()
-            );
-        }
-
-        // ---- the fallback controller: read the residual trace, decide whether to switch ----
-        //
-        // # Why every switch is followed by a cooldown
-        //
-        // Each of these actions discards the DIIS history — it has to, because the history
-        // describes a map that has just changed. But a detector that fires again immediately
-        // discards the history it just rebuilt, and the iteration is left running a bare linear
-        // mix forever. That is not hypothetical: the first version of this controller took a BN
-        // cell that was converging slowly and pinned it at a 1.5 %-per-iteration decay for 355
-        // passes, because the stall detector re-fired every twelve of them. The remedy for a
-        // stall is not applying the remedy more often.
-        dp_trace.push(dp);
-        if cooldown > 0 {
-            cooldown -= 1;
-        } else if options.adaptive && dp > options.p_tol {
-            // The `dp > p_tol` gate covers every judgment below. Under the tolerance the residual
-            // is floating-point noise, and `dp > 2 * best` is then satisfied by noise alone —
-            // which had the controller call a run that had reached `dP = 1e-10` diverging, and
-            // discard the history it had converged with.
-            let best = dp_trace.iter().copied().fold(f64::INFINITY, f64::min);
-            // **Judgment B — diverging or oscillating.** Not "it went up once": Pulay steps
-            // legitimately overshoot on the way down. A residual at twice its own best, eight
-            // passes in, is not on its way anywhere.
-            let diverging = dp_trace.len() >= 8 && dp > 2.0 * best;
-            // **Judgment C — stiff.** Falling, but by so little per pass that the iteration
-            // limit will arrive first. The geometric mean ratio over the last eight passes,
-            // which is insensitive to one flat step and to the period-4 oscillation a Pulay
-            // mixer superimposes on an otherwise healthy decay.
-            let stiff = dp_trace.len() >= 12 && {
-                let tail = &dp_trace[dp_trace.len() - 9..];
-                let ratio = (tail[8].max(1.0e-300) / tail[0].max(1.0e-300)).powf(0.125);
-                ratio > 0.99 && dp > options.p_tol
-            };
-            if diverging {
-                // Kerker first, and only then a tighter mix. Damping alone converges a sloshing
-                // system too, eventually — it damps every direction equally, so the well
-                // conditioned ones pay for the badly conditioned one, and "eventually" is the
-                // iteration limit. The preconditioner is what makes a usable mix affordable,
-                // which is why the mix only drops to 0.2 here and to 0.1 on a second failure.
-                let (kappa, next_mixing) = if fallback.kerker_kappa > 0.0 {
-                    (fallback.kerker_kappa * 2.0, 0.1)
-                } else {
-                    (KERKER_KAPPA_START, 0.2)
-                };
-                kerker = Some(crate::pbc::kerker::Kerker::new(
-                    molecule,
-                    params,
-                    &pairs.pairs,
-                    delta,
-                    kappa,
-                )?);
-                fallback.kerker_kappa = kappa;
-                mixing = mixing.min(next_mixing);
-                history.clear();
-                fallback.diis_resets += 1;
-                dp_trace.clear();
-                cooldown = COOLDOWN;
-                if trace {
-                    eprintln!(
-                        "[am1 pbc scf] diverging: Kerker kappa {kappa:.2} eV^-1, mixing {mixing:.2}"
-                    );
-                }
-            } else if stiff && smearing_raises < MAX_SMEARING_RAISES {
-                // Blur the Fermi surface. A stalled residual at a fixed occupation usually means
-                // two levels are trading places across the chemical potential every pass, which
-                // is a discontinuity in the map being iterated, not a slow contraction.
-                smearing = if smearing < 0.3 {
-                    0.3
-                } else {
-                    (smearing * 2.0).min(MAX_SMEARING_EV)
-                };
-                smearing_raises += 1;
-                dp_at_raise = dp;
-                hot_for = 0;
-                fallback.max_smearing_ev = fallback.max_smearing_ev.max(smearing);
-                history.clear();
-                fallback.diis_resets += 1;
-                dp_trace.clear();
-                cooldown = COOLDOWN;
-                if trace {
-                    eprintln!(
-                        "[am1 pbc scf] stiff: electronic temperature raised to {smearing:.2} eV"
-                    );
-                }
-            } else if smearing > options.smearing_ev {
-                // Anneal back once the raise has bought something — an order of magnitude off the
-                // residual it was raised at — or once it is clear it never will. The fixed point
-                // moves with the temperature, so the history goes with it.
-                hot_for += 1;
-                if dp < 0.05 * dp_at_raise || hot_for > ANNEAL_PATIENCE {
-                    smearing = (smearing * 0.5).max(options.smearing_ev);
-                    if smearing < options.smearing_ev + 1.0e-3 {
-                        smearing = options.smearing_ev;
-                    }
-                    dp_at_raise = dp;
-                    hot_for = 0;
-                    history.clear();
-                    fallback.diis_resets += 1;
-                    dp_trace.clear();
-                    cooldown = COOLDOWN;
-                    if trace {
-                        eprintln!(
-                            "[am1 pbc scf] annealing: electronic temperature down to {smearing:.3} eV"
-                        );
-                    }
-                }
-            }
-        }
-        fallback.final_mixing = mixing;
-
-        // Kerker preconditioning, on the residual the mixer steps along — never on `dp`, which
-        // has already been measured, and never on `new_channels`, which is what a converged run
-        // returns. Only the origin block carries atomic charge, so only it is touched.
-        if let Some(k) = kerker.as_ref() {
-            let width = nao * nao;
-            let n_blocks = translations.len();
-            let mut scratch = Matrix::zeros(nao, nao);
-            for ci in 0..channels.len() {
-                let start = ci * n_blocks * width + origin_index * width;
-                scratch
-                    .as_mut_slice()
-                    .copy_from_slice(&diis_resid[start..start + width]);
-                k.apply(&mut scratch, &basis);
-                diis_resid[start..start + width].copy_from_slice(scratch.as_slice());
-            }
-        }
-
-        // Pulay (DIIS) mixing on the real-space blocks, falling back to the linear mix. `dp` above
-        // is the residual's sup norm and means the same thing however the next input is built:
-        // the criterion measures the iteration, not the mixer.
-        let mut extrapolated: Option<Vec<f64>> = None;
-        if diis_depth >= 2 {
-            if history.len() == diis_depth {
-                history.remove(0);
-            }
-            history.push((diis_input.clone(), diis_resid.clone()));
-            let residuals: Vec<&[f64]> = history.iter().map(|(_, r)| r.as_slice()).collect();
-            // # There is no bound on `Σ|c_i|` here, and there was
-            //
-            // Through 0.2.2 a step whose coefficients summed to more than 40 was thrown away and
-            // the whole history discarded. The reasoning — large cancelling coefficients mean an
-            // extrapolation outside the span the residuals resolve — is the usual one and is
-            // wrong for the case that matters. When the iteration is decaying geometrically
-            // along one dominant mode, consecutive residuals are nearly parallel, and the
-            // *correct* Pulay answer at depth two is `c = (−499, 500)` for a ratio of 0.998:
-            // Aitken extrapolation, the thing that turns a slow linear decay into convergence.
-            // Bounding it rejects exactly that step, every pass, and the history never survives
-            // to depth three.
-            //
-            // Measured, on zincblende BN at a 4×4×4 mesh: the history was cleared on **every
-            // iteration**, so the run was a bare 0.1 linear mix and did not converge in 400
-            // passes at any setting. Without the bound it converges in 119. Rutile GeO₂, which
-            // converged either way, went from 62 iterations to 38 — to the same energy, to all
-            // twelve digits. Nothing in the suite got slower.
-            //
-            // What still refuses a step is [`pulay_coefficients`] itself: the bordered solve has
-            // a pivot guard, and non-finite coefficients are rejected there. Those are about the
-            // solve being meaningless, which is a different thing from the answer being large.
-            if let Some(c) = pulay_coefficients(&residuals) {
-                let mut next = vec![0.0; diis_input.len()];
-                for (ci, (p_in, r)) in c.iter().zip(&history) {
-                    for ((n, p), rv) in next.iter_mut().zip(p_in).zip(r) {
-                        *n += ci * (p + mixing * rv);
-                    }
-                }
-                extrapolated = Some(next);
-            }
-        }
-
-        match extrapolated {
-            Some(next) => {
-                let mut k = 0;
-                for ch in channels.iter_mut() {
-                    for block in ch.blocks.iter_mut() {
-                        for o in block.as_mut_slice().iter_mut() {
-                            *o = next[k];
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            None => {
-                // `diis_resid`, not `new − old`: the preconditioner above rewrote the residual,
-                // and the linear fallback has to step along the same direction the Pulay branch
-                // would have. Recomputing the difference here would quietly ignore it.
-                let mut k = 0;
-                for ch in channels.iter_mut() {
-                    for block in ch.blocks.iter_mut() {
-                        for o in block.as_mut_slice().iter_mut() {
-                            *o += mixing * diis_resid[k];
-                            k += 1;
-                        }
-                    }
-                }
-            }
+    if let Some(extra) = k_terms {
+        if extra.len() != k_points.len() {
+            return Err(Am1Error::InvalidInput(format!(
+                "{} k-resolved extra terms for {} k points",
+                extra.len(),
+                k_points.len()
+            )));
         }
     }
+    let cycle = Cycle {
+        core: &core,
+        pairs: &pairs,
+        basis: &basis,
+        molecule,
+        params,
+        long_range: delta,
+        k_points: &k_points,
+        k_terms,
+        electrons: channel_electrons,
+        capacity: channel_capacity,
+        filling,
+    };
+    let controls = Controls {
+        max_iter: options.max_scf,
+        e_tol: options.e_tol,
+        p_tol: options.p_tol,
+        history: options.diis_history,
+        mixing: options.mixing,
+        adaptive: options.adaptive,
+        check_stability: options.check_stability,
+        gentle: false,
+    };
+    let Outcome {
+        state,
+        converged,
+        iterations,
+        fallback,
+        stable,
+    } = cycle.solve(channels, &controls)?;
+    let channels = state.density;
+    let electronic = state.electronic;
+    let (band_energy, fermi_energy, entropy) =
+        (state.band_energy, state.fermi_energy, state.entropy);
 
     // Total and spin densities.
     let mut density = RealSpaceBlocks::zeros(&translations, nao);
@@ -1925,6 +1451,7 @@ pub(crate) fn run_pbc_scf_with_k_terms(
         density,
         spin_density,
         unrestricted: use_uhf,
+        stable,
         electronic_ev: electronic,
         core_ev,
         total_ev: electronic + core_ev,
@@ -1974,6 +1501,7 @@ mod spin_channel_tests {
             density: total,
             spin_density: spin.clone(),
             unrestricted: spin.is_some(),
+            stable: None,
             electronic_ev: 0.0,
             core_ev: 0.0,
             total_ev: 0.0,
@@ -2025,8 +1553,14 @@ mod spin_channel_tests {
                 }
             }
         }
-        assert!(worst_sum < 1.0e-15, "Pα + Pβ ≠ P by {worst_sum:.3e}");
-        assert!(worst_diff < 1.0e-15, "Pα − Pβ ≠ S by {worst_diff:.3e}");
+        assert!(
+            worst_sum < 1.0e-15,
+            "Palpha + Pbeta != P by {worst_sum:.3e}"
+        );
+        assert!(
+            worst_diff < 1.0e-15,
+            "Palpha - Pbeta != S by {worst_diff:.3e}"
+        );
     }
 
     /// Restricted, one channel carries both spins — and `scale · P^σ` summed over channels has to

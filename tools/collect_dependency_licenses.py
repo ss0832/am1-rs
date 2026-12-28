@@ -42,26 +42,17 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD_PARTY_LICENSES.md"
 
-#: Filenames a crate might keep its licence in. Ordered so the most specific wins in reporting.
-LICENSE_NAMES = (
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
-    "LICENSE-ZLIB",
-    "LICENSE-BSD",
-    "LICENSE-BSL",
-    "LICENSE.md",
-    "LICENSE.txt",
-    "LICENSE",
-    "COPYING",
-    "UNLICENSE",
-    "LICENSE-THIRD-PARTY",
-)
+#: How the name of a file that has to travel with a copy begins, in any case. Matching a list of
+#: exact names missed the notices of the code faer ports (`COPYING.LAPACK.BSD` and others), and
+#: found `license-mit` only on a file system that ignores case.
+NOTICE = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicen[sc]e|authors|patents)", re.IGNORECASE)
 
 
 #: Canonical text for licences whose crates ship no file of their own.
@@ -93,7 +84,7 @@ SOFTWARE.""",
 
 def metadata() -> dict:
     out = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--all-features"],
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"],
         cwd=ROOT,
         capture_output=True,
         check=True,
@@ -125,12 +116,14 @@ def license_texts(package: dict) -> list[tuple[str, str]]:
     """`(filename, text)` for every licence file shipped with the crate."""
     directory = pathlib.Path(package["manifest_path"]).parent
     found = []
-    for name in LICENSE_NAMES:
-        path = directory / name
-        if path.is_file():
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
-            if text:
-                found.append((name, text))
+    # Also the `LICENSES/` directory of a crate that follows the REUSE convention.
+    for path in sorted(directory.rglob("*"), key=lambda p: p.as_posix().lower()):
+        relative = path.relative_to(directory)
+        if not path.is_file() or path.suffix in (".rs", ".py") or not NOTICE.match(relative.parts[0]):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            found.append((relative.as_posix(), text))
     return found
 
 

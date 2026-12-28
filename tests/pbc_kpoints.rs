@@ -22,10 +22,10 @@
 
 use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
-use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
+use am1_rs::pbc::{run_pbc_scf, KMesh, KPoint, PbcOptions};
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn hydrogen_chain(cells: usize, a: f64) -> Molecule {
     // A chain of H2 units along x: a clean, gapped, genuinely one-dimensional test case with
@@ -150,6 +150,8 @@ fn a_forced_unrestricted_closed_shell_reproduces_the_restricted_answer() {
         &params,
         &PbcOptions {
             unrestricted: true,
+            // This chain has a lower state with alternating spins, and the search would find it.
+            check_stability: false,
             ..pbc_options(mesh)
         },
     )
@@ -206,6 +208,7 @@ fn metallic_options() -> PbcOptions {
         realspace_cutoff: 48.0,
         exchange_cutoff: Some(20.0),
         smearing_ev: 0.2,
+        allow_odd_electrons: true,
         mixing: 0.2,
         max_scf: 600,
         ..PbcOptions::default()
@@ -312,4 +315,117 @@ fn the_density_matrix_decays_with_a_mesh_but_not_at_gamma() {
         "the sampled density matrix should decay much faster than the Gamma one: \
          {mesh_far:.3e} vs {gamma_far:.3e}"
     );
+}
+
+/// The exchange is cut where the density of the list repeats. A third typed with six digits was on no
+/// mesh, so it was not cut at all (44 eV too low), and a diagonal passed for the mesh around it.
+#[test]
+fn a_list_of_points_is_worth_what_it_samples() {
+    use am1_rs::math::Vec3;
+    let params = Am1Parameters::standard().unwrap();
+    let ang = am1_rs::constants::ANGSTROM_TO_BOHR;
+    let atom = |z, x: f64, y: f64| am1_rs::Atom {
+        z,
+        position: Vec3::new(x, y, 0.0) * ang,
+    };
+    let side = 2.5;
+    let cell = |a: [f64; 2], b: [f64; 2]| {
+        let v = |x: [f64; 2]| Vec3::new(x[0], x[1], 0.0) * ang;
+        Lattice::from_vectors(v(a), v(b), Vec3::new(0.0, 0.0, 40.0), [true, true, false]).unwrap()
+    };
+    let one = Molecule::new(vec![atom(9, 0.0, 0.0), atom(1, 0.83, 0.0)])
+        .with_cell(cell([side, 0.0], [0.0, side]));
+    let energy = |m: &Molecule, points: &[[f64; 2]]| {
+        let weight = 1.0 / points.len() as f64;
+        let options = PbcOptions {
+            kpoints: Some(
+                points
+                    .iter()
+                    .map(|p| KPoint {
+                        fractional: [p[0], p[1], 0.0],
+                        weight,
+                    })
+                    .collect(),
+            ),
+            ..PbcOptions::default()
+        };
+        run_pbc_scf(m, &params, &options).unwrap().total_ev
+    };
+    let thirds = |third: f64| -> Vec<[f64; 2]> {
+        let of = [-third, 0.0, third];
+        of.iter().flat_map(|&x| of.map(|y| [x, y])).collect()
+    };
+    let exact = energy(&one, &thirds(1.0 / 3.0));
+    for typed in [0.333333, 0.33333, 0.3333] {
+        let found = energy(&one, &thirds(typed));
+        assert!((found - exact).abs() < 5.0e-3, "{typed}: {found} {exact}");
+    }
+    // Γ and (½, ½) are the √2 × √2 supercell at Γ.
+    let two = Molecule::new(vec![
+        atom(9, 0.0, 0.0),
+        atom(1, 0.83, 0.0),
+        atom(9, side, 0.0),
+        atom(1, side + 0.83, 0.0),
+    ])
+    .with_cell(cell([side, side], [side, -side]));
+    let folded = energy(&one, &[[0.0, 0.0], [0.5, 0.5]]);
+    let whole = 0.5 * energy(&two, &[[0.0, 0.0]]);
+    assert!((folded - whole).abs() < 1.0e-4, "{folded} {whole}");
+}
+
+/// A list was compared with the exchange inside the cutoff that was asked for, and the sums then went
+/// out to the longer one that the structure needs: 14 eV too low. And one that is a single point but
+/// for a little weight elsewhere passed for a list that never repeats: 30 to 126 eV.
+#[test]
+fn a_list_of_points_does_not_count_a_bond_twice() {
+    let params = Am1Parameters::standard().unwrap();
+    let atom = |z, x: [f64; 3]| Atom {
+        z,
+        position: Vec3::new(x[0], x[1], x[2]) * ANG,
+    };
+    let (dx, dy) = (0.625, 0.42);
+    let chain = Molecule::new(vec![
+        atom(6, [-dx, dy, 0.0]),
+        atom(6, [dx, -dy, 0.0]),
+        atom(1, [-dx, dy + 0.63, 0.9]),
+        atom(1, [-dx, dy + 0.63, -0.9]),
+        atom(1, [dx, -dy - 0.63, 0.9]),
+        atom(1, [dx, -dy - 0.63, -0.9]),
+    ])
+    .with_cell(
+        Lattice::from_vectors(
+            Vec3::new(2.5, 0.0, 0.0) * ANG,
+            Vec3::new(0.0, 40.0, 0.0) * ANG,
+            Vec3::new(0.0, 0.0, 40.0) * ANG,
+            [true, false, false],
+        )
+        .unwrap(),
+    );
+    let energy = |kmesh, kpoints, exchange| {
+        let options = PbcOptions {
+            kmesh,
+            kpoints,
+            exchange_cutoff: exchange,
+            realspace_cutoff: 10.0,
+            ..PbcOptions::default()
+        };
+        run_pbc_scf(&chain, &params, &options).map(|r| r.total_ev)
+    };
+    for (n, exchange) in [(5, None), (6, None), (5, Some(20.0))] {
+        let mesh = KMesh::MonkhorstPack([n, 1, 1]);
+        let points = mesh.resolve(&chain.cell.unwrap(), true).unwrap();
+        let expected = energy(mesh, None, exchange).unwrap();
+        let found = energy(KMesh::Gamma, Some(points), exchange).unwrap();
+        assert!((found - expected).abs() < 1.0e-6, "{n}: {found} {expected}");
+    }
+    // Γ alone cuts the bonds, and so do these.
+    for weight in [0.5, 0.1, 1.0e-6] {
+        let point = |x, weight| KPoint {
+            fractional: [x, 0.0, 0.0],
+            weight,
+        };
+        let points = vec![point(0.0, 1.0 - weight), point(0.3137, weight)];
+        let error = energy(KMesh::Gamma, Some(points), Some(20.0)).unwrap_err();
+        assert!(error.to_string().contains("k-point"), "{weight}: {error}");
+    }
 }

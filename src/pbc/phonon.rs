@@ -79,6 +79,34 @@ use crate::pbc::kpoints::KPoint;
 use crate::scf::Am1Options;
 use crate::system::{Atom, Molecule};
 
+/// Turn each column so that its largest component is real and positive.
+///
+/// The phase of an eigenvector is arbitrary, and a solver returns whatever its arithmetic ends on:
+/// at Γ, where everything is real, some modes used to come back purely imaginary, and a caller who
+/// read the real part saw nothing move. The first of several components of equal size decides.
+pub(crate) fn fix_phases(vectors: &mut CMatrix) {
+    for column in 0..vectors.n {
+        let size = |row: usize| vectors.re[(row, column)].hypot(vectors.im[(row, column)]);
+        let largest = (0..vectors.n).map(size).fold(0.0, f64::max);
+        let Some(row) = (0..vectors.n).find(|&row| size(row) >= largest * (1.0 - 1.0e-6)) else {
+            continue;
+        };
+        if largest == 0.0 {
+            continue;
+        }
+        let (c, s) = (
+            vectors.re[(row, column)] / size(row),
+            vectors.im[(row, column)] / size(row),
+        );
+        for row in 0..vectors.n {
+            let (re, im) = (vectors.re[(row, column)], vectors.im[(row, column)]);
+            vectors.re[(row, column)] = re * c + im * s;
+            vectors.im[(row, column)] = im * c - re * s;
+        }
+        vectors.im[(row, column)] = 0.0;
+    }
+}
+
 /// `sqrt(eV / (Å²·amu))` → cm⁻¹, the same conversion the molecular vibrational analysis uses.
 pub const SQRT_EV_PER_ANG2_AMU_TO_CM: f64 = crate::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM;
 
@@ -116,15 +144,26 @@ pub struct ForceConstants {
     pub supercell: [usize; 3],
     /// Atoms in the primitive cell.
     pub nat: usize,
+    /// How much of the pair `(a, b)` was filed under each translation, `nat × nat`: one shared
+    /// out over the images that tie for nearest. The non-analytic term is spread the same way.
+    shares: HashMap<ImageOffset, Matrix>,
+    /// `false` when the supercell has an electronic state below the one used here, in which the
+    /// primitive cells are no longer alike.
+    ///
+    /// The constants are then those of the symmetric solution, which is a saddle point: they
+    /// are the derivatives of that solution's energy, and say nothing about the distorted state.
+    /// A larger supercell, or a k mesh with [`crate::pbc::pbc_hessian`], shows whether the
+    /// lower state belongs to the crystal or to the small supercell.
+    pub reference_stable: bool,
 }
 
 /// Where a supercell atom came from: which primitive atom, in which image cell.
-fn supercell_atom_index(cell: usize, prim: usize, nat: usize) -> usize {
+pub(crate) fn supercell_atom_index(cell: usize, prim: usize, nat: usize) -> usize {
     cell * nat + prim
 }
 
 /// Enumerate the supercell's image cells in a fixed order, with their translations.
-fn supercell_cells(supercell: [usize; 3]) -> Vec<(usize, [i32; 3])> {
+pub(crate) fn supercell_cells(supercell: [usize; 3]) -> Vec<(usize, [i32; 3])> {
     let mut out = Vec::with_capacity(supercell[0] * supercell[1] * supercell[2]);
     let mut index = 0;
     for i in 0..supercell[0] {
@@ -139,12 +178,12 @@ fn supercell_cells(supercell: [usize; 3]) -> Vec<(usize, [i32; 3])> {
 }
 
 /// Every translation congruent to `t` modulo the supercell lattice that puts `delta = r_b − r_a`
-/// at the shortest distance — the Wigner–Seitz images of the pair, plural when they tie.
+/// at the shortest distance: the Wigner–Seitz images of the pair, plural when they tie.
 ///
-/// Searching `−1, 0, +1` supercell periods along each axis is enough: `t` already lies inside one
-/// supercell period, so the nearest congruent translation cannot be more than one period away.
-/// A non-periodic axis, or one the supercell does not repeat along, contributes only `0` — there
-/// is no other image to fold onto.
+/// The atoms may be listed in any cell and the cell may be skewed, so the search is centred on the
+/// rounded image and its width follows from the plane spacings: the shortest vector is no longer
+/// than half the sum of the supercell vectors, and a lattice vector that short has indices no
+/// larger than that length over the spacing.
 ///
 /// The tie tolerance is on the *squared* distance and relative to the cell, so it scales with the
 /// lattice rather than being an absolute length that would be too tight for a large cell and too
@@ -155,28 +194,29 @@ fn minimum_images(
     t: [i32; 3],
     delta: Vec3,
 ) -> Vec<ImageOffset> {
-    let span = |axis: usize| -> i32 {
-        if lattice.periodic[axis] {
-            1
-        } else {
-            0
-        }
-    };
+    let big = lattice.repeated(supercell);
+    let nearest = big
+        .minimum_image_with_offset(delta + lattice.translation(ImageOffset { n: t }))
+        .1;
+    let reach = 0.5
+        * (0..3)
+            .filter(|&axis| lattice.periodic[axis])
+            .map(|axis| big.cell.col[axis].norm())
+            .sum::<f64>();
+    // Two images no farther than `reach` from the atom are no farther than twice that apart.
+    let span = big.image_ranges(2.0 * reach);
     let mut best = f64::INFINITY;
     let mut candidates: Vec<(ImageOffset, f64)> = Vec::new();
-    for i in -span(0)..=span(0) {
-        for j in -span(1)..=span(1) {
-            for k in -span(2)..=span(2) {
-                let n = [
-                    t[0] + i * supercell[0] as i32,
-                    t[1] + j * supercell[1] as i32,
-                    t[2] + k * supercell[2] as i32,
-                ];
+    for i in -span[0]..=span[0] {
+        for j in -span[1]..=span[1] {
+            for k in -span[2]..=span[2] {
+                let m = [i, j, k];
+                let n = std::array::from_fn(|axis| {
+                    t[axis] + (nearest.n[axis] + m[axis]) * supercell[axis] as i32
+                });
                 let offset = ImageOffset { n };
                 let d2 = (delta + lattice.translation(offset)).norm2();
-                if d2 < best {
-                    best = d2;
-                }
+                best = best.min(d2);
                 candidates.push((offset, d2));
             }
         }
@@ -197,7 +237,6 @@ fn minimum_images(
     // A fixed order so that the `HashMap` insertion sequence — and therefore nothing at all — is
     // the same on every run. See `ordered_blocks`.
     out.sort_unstable_by_key(|offset| offset.n);
-    out.dedup_by_key(|offset| offset.n);
     out
 }
 
@@ -219,8 +258,15 @@ pub fn build_supercell(primitive: &Molecule, supercell: [usize; 3]) -> Result<Mo
         }
     }
 
+    const MOST_ATOMS: usize = 100_000;
     let nat = primitive.atoms.len();
-    let mut atoms = Vec::with_capacity(nat * supercell[0] * supercell[1] * supercell[2]);
+    let cells =
+        crate::pbc::kpoints::count(supercell, MOST_ATOMS / nat.max(1)).ok_or_else(|| {
+            Am1Error::InvalidInput(format!(
+                "a supercell of {supercell:?} cells with {nat} atoms each is too large"
+            ))
+        })?;
+    let mut atoms = Vec::with_capacity(nat * cells);
     for (_, t) in supercell_cells(supercell) {
         let shift = cell.translation(ImageOffset { n: t });
         for atom in &primitive.atoms {
@@ -239,7 +285,7 @@ pub fn build_supercell(primitive: &Molecule, supercell: [usize; 3]) -> Result<Mo
     )?;
     Ok(Molecule {
         atoms,
-        charge: primitive.charge * (supercell[0] * supercell[1] * supercell[2]) as f64,
+        charge: primitive.charge * cells as f64,
         multiplicity: primitive.multiplicity,
         cell: Some(scaled),
     })
@@ -287,11 +333,81 @@ impl ForceConstants {
         let cell = primitive
             .cell
             .ok_or_else(|| Am1Error::InvalidInput("phonons need a periodic cell".into()))?;
-        let nat = primitive.atoms.len();
+        if options.multiplicity > 1 || primitive.multiplicity > 1 {
+            return Err(Am1Error::InvalidInput(
+                "phonons from a supercell are for closed shells. For an open shell use DFPT, \
+                 `pbc::frequencies_dfpt` or `dfpt` in Python, which gives them at any q from the \
+                 primitive cell"
+                    .into(),
+            ));
+        }
+        if cell.n_periodic() == 0 {
+            return Err(Am1Error::InvalidInput(
+                "phonons need a cell with at least one periodic direction".into(),
+            ));
+        }
+        // An even supercell would pair the odd electrons of its cells and answer for a closed shell.
+        let valence: f64 = (primitive.atoms.iter())
+            .map(|a| Ok(params.element(a.z)?.core_charge))
+            .sum::<Result<f64>>()?;
+        let electrons = valence - crate::scf::resolve_charge_state(primitive, options.charge, 1)?.0;
+        if (electrons.round() - electrons).abs() < 1.0e-6 && electrons.round() % 2.0 == 1.0 {
+            return Err(Am1Error::InvalidInput(format!(
+                "phonons from a supercell are for closed shells, and this cell has an odd number of \
+                 electrons ({electrons}). DFPT, `pbc::frequencies_dfpt` or `dfpt` in Python, gives \
+                 them at any q from the primitive cell, with multiplicity 2 for a radical"
+            )));
+        }
         let big = build_supercell(primitive, supercell)?;
-        let hessian = crate::hessian::analytic_hessian(&big, params, options, 1.0e-3)?;
+        let response = {
+            let cells = supercell.iter().product::<usize>();
+            let options = Am1Options {
+                // Per primitive cell in the options, for the whole supercell here.
+                charge: options.charge * cells as f64,
+                // `Φ(T)` only exists if every primitive cell is in the same state. The search for
+                // the lowest state of the supercell is free to break that symmetry (it finds a
+                // bond-alternating state of 2×2 graphene, 4 meV per cell lower), and the blocks
+                // read off such a state are not force constants of the crystal.
+                check_stability: false,
+                ..options.clone()
+            };
+            crate::hessian::analytic_hessian_with_response(&big, params, &options, 1.0e-3)?
+        };
+        let mut constants = Self::from_hessian(primitive, cell, supercell, &response.hessian)?;
+        constants.reference_stable = response.reference_stable();
+        Ok(constants)
+    }
 
+    /// The force constants of `primitive` from the second derivatives of its energy **per cell**
+    /// ([`crate::pbc::pbc_hessian`]), in eV/Bohr².
+    ///
+    /// Those are summed over the lattice translations, so only the frequencies at `q = 0` can be
+    /// had from them; what they have over a supercell is that they come from a k mesh.
+    pub fn from_cell_hessian(primitive: &Molecule, hessian: &Matrix) -> Result<Self> {
+        let cell = primitive
+            .cell
+            .ok_or_else(|| Am1Error::InvalidInput("phonons need a periodic cell".into()))?;
+        let n = 3 * primitive.atoms.len();
+        if hessian.rows != n || hessian.cols != n {
+            return Err(Am1Error::InvalidInput(format!(
+                "the Hessian of {} atoms is {n} by {n}, not {} by {}",
+                primitive.atoms.len(),
+                hessian.rows,
+                hessian.cols
+            )));
+        }
+        Self::from_hessian(primitive, cell, [1, 1, 1], hessian)
+    }
+
+    fn from_hessian(
+        primitive: &Molecule,
+        cell: Lattice,
+        supercell: [usize; 3],
+        hessian: &Matrix,
+    ) -> Result<Self> {
+        let nat = primitive.atoms.len();
         let mut blocks: HashMap<ImageOffset, Matrix> = HashMap::new();
+        let mut shares: HashMap<ImageOffset, Matrix> = HashMap::new();
         for (cell_index, t) in supercell_cells(supercell) {
             for a in 0..nat {
                 // Home cell is index 0 by construction of `supercell_cells`.
@@ -306,6 +422,9 @@ impl ForceConstants {
                     );
                     let share = 1.0 / images.len() as f64;
                     for image in images {
+                        shares
+                            .entry(image)
+                            .or_insert_with(|| Matrix::zeros(nat, nat))[(a, b)] += share;
                         let block = blocks
                             .entry(image)
                             .or_insert_with(|| Matrix::zeros(3 * nat, 3 * nat));
@@ -334,6 +453,8 @@ impl ForceConstants {
             lattice: cell,
             supercell,
             nat,
+            shares,
+            reference_stable: true,
         })
     }
 
@@ -412,12 +533,19 @@ impl ForceConstants {
     /// direction, which is what makes the `q → 0` limit direction dependent and the longitudinal
     /// branch stiffer than the transverse ones.
     ///
-    /// `direction` is that Cartesian direction; it need not be normalized, and it must not be
-    /// zero — at exactly `q = 0` the term is undefined, which is the physics rather than a
-    /// limitation. Pass the direction along which the limit is being taken.
+    /// # Where it is added
+    ///
+    /// At `q = 0` in full, along `direction`. That vector need not be normalized and must not be
+    /// zero: at exactly `q = 0` the term has no value without one.
+    ///
+    /// Away from zone centre the supercell is already exact at the `q` it can represent, and
+    /// adding the term there would spoil it. So it is spread over the supercell's translations
+    /// (the mixed-space interpolation of Wang et al., *J. Phys.: Condens. Matter* 22, 202201
+    /// (2010)): it fades in as `q → 0`, vanishes at every other commensurate point, and there the
+    /// direction is that of `q` itself, so `direction` is not used.
     ///
     /// `born` comes from [`crate::pbc::born_charges`] and `epsilon` from
-    /// [`crate::pbc::dielectric_tensor`]; the caveats on the latter apply here too.
+    /// [`crate::pbc::dielectric_tensor`]; `measure` is the cell volume, Bohr³.
     pub fn dynamical_matrix_with_lo_to(
         &self,
         q: KPoint,
@@ -439,18 +567,26 @@ impl ForceConstants {
         if !self.lattice.is_fully_periodic() {
             return Err(Am1Error::InvalidInput(
                 "the LO-TO non-analytic term implemented here is three-dimensional: its \
-                 4π/(Ω q·ε∞·q) kernel is the 3D dipole-dipole Fourier transform, and Ω must be a \
-                 volume. A 1D chain has no LO-TO splitting as q → 0 (the term vanishes as \
-                 q² ln q) and a slab needs 2π/(A q); neither is implemented. Use \
+                 4*pi/(Omega q.eps_inf.q) kernel is the 3D dipole-dipole Fourier transform, and Omega must be a \
+                 volume. A 1D chain has no LO-TO splitting as q -> 0 (the term vanishes as \
+                 q^2 ln q) and a slab needs 2pi/(A q); neither is implemented. Use \
                  `dynamical_matrix` for a chain or a slab."
                     .into(),
             ));
         }
         let mut d = self.dynamical_matrix(q);
+        // The nearest equivalent `q`, and whether it is the zone centre.
+        let reduced: [f64; 3] = std::array::from_fn(|i| q.fractional[i] - q.fractional[i].round());
+        let gamma = reduced.iter().all(|x| x.abs() < 1.0e-9);
+        let direction = if gamma {
+            direction
+        } else {
+            self.shortest_wavevector(reduced)
+        };
         let n = direction.norm();
-        if n < 1.0e-12 {
+        if !n.is_finite() || n < 1.0e-12 {
             return Err(Am1Error::InvalidInput(
-                "the non-analytic term needs a direction to take the q → 0 limit along; it is \
+                "the non-analytic term needs a direction to take the q -> 0 limit along; it is \
                  undefined at exactly q = 0"
                     .into(),
             ));
@@ -471,10 +607,10 @@ impl ForceConstants {
                 denom += qhat[a] * epsilon[a][b] * qhat[b];
             }
         }
-        if denom.abs() < 1.0e-12 {
-            return Err(Am1Error::InvalidInput(
-                "q·ε_∞·q vanishes, so the non-analytic term is singular".into(),
-            ));
+        if !(denom > 1.0e-12 && measure > 0.0 && measure.is_finite()) {
+            return Err(Am1Error::InvalidInput(format!(
+                "the non-analytic term needs q.eps_inf.q > 0 and a cell volume, got {denom} and {measure}"
+            )));
         }
 
         // (q·Z*_a)_α = Σ_γ q_γ Z*_{a,γα}
@@ -491,21 +627,53 @@ impl ForceConstants {
             })
             .collect();
 
+        // `e²/Bohr³` is Hartree/Bohr², and everything else here is in eV. Through 0.2.3 the
+        // conversion was missing and the splitting came out 27 times too small.
         let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
-        let prefactor = 4.0 * std::f64::consts::PI / (measure * denom);
+        let prefactor = 4.0 * std::f64::consts::PI * crate::constants::HARTREE_TO_EV * a0_sq
+            / (measure * denom);
+        let cells = self.supercell.iter().product::<usize>() as f64;
+        let mut ordered: Vec<_> = self.shares.iter().collect();
+        ordered.sort_unstable_by_key(|(t, _)| t.n);
         for a in 0..self.nat {
             for b in 0..self.nat {
+                // `(1/N) Σ_T e^{iq·T}` over this pair's translations: one at Γ, zero at the
+                // supercell's other commensurate points.
+                let (mut re, mut im) = (0.0, 0.0);
+                for (t, share) in &ordered {
+                    let (c, s) = q.phase(**t);
+                    re += c * share[(a, b)] / cells;
+                    im += s * share[(a, b)] / cells;
+                }
                 let inv_mass = 1.0 / (self.masses[a] * self.masses[b]).sqrt();
                 for i in 0..3 {
                     for j in 0..3 {
-                        let v = prefactor * qz[a][i] * qz[b][j] * a0_sq * inv_mass;
-                        d.add(3 * a + i, 3 * b + j, v, 0.0);
+                        let v = prefactor * qz[a][i] * qz[b][j] * inv_mass;
+                        d.add(3 * a + i, 3 * b + j, v * re, v * im);
                     }
                 }
             }
         }
         d.hermitianize();
         Ok(d)
+    }
+
+    /// The shortest Cartesian wavevector equivalent to `fractional`.
+    fn shortest_wavevector(&self, fractional: [f64; 3]) -> Vec3 {
+        let b = self.lattice.reciprocal_vectors_2pi();
+        let base = b[0] * fractional[0] + b[1] * fractional[1] + b[2] * fractional[2];
+        let mut best = base;
+        for i in -2..=2 {
+            for j in -2..=2 {
+                for k in -2..=2 {
+                    let q = base + b[0] * f64::from(i) + b[1] * f64::from(j) + b[2] * f64::from(k);
+                    if q.norm2() < best.norm2() {
+                        best = q;
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Harmonic frequencies at `q` including LO–TO splitting. See
@@ -519,18 +687,7 @@ impl ForceConstants {
         measure: f64,
     ) -> Result<Vec<f64>> {
         let d = self.dynamical_matrix_with_lo_to(q, direction, born, epsilon, measure)?;
-        let eigen = hermitian_eigen(&d)?;
-        Ok(eigen
-            .values
-            .iter()
-            .map(|&lambda| {
-                if lambda >= 0.0 {
-                    SQRT_EV_PER_ANG2_AMU_TO_CM * lambda.sqrt()
-                } else {
-                    -SQRT_EV_PER_ANG2_AMU_TO_CM * (-lambda).sqrt()
-                }
-            })
-            .collect())
+        Ok(self.modes_of(&d)?.frequencies_cm)
     }
 
     /// Harmonic frequencies at `q`, cm⁻¹, ascending. Negative denotes an imaginary mode.
@@ -560,15 +717,33 @@ impl ForceConstants {
     /// Complex, unlike the molecular case: at `q ≠ 0` the pattern carries a Bloch phase between
     /// cells, and the imaginary part is that phase rather than a numerical residue.
     pub fn modes(&self, q: KPoint) -> Result<PhononModes> {
+        for axis in 0..3 {
+            if !self.lattice.periodic[axis] && q.fractional[axis] != 0.0 {
+                return Err(Am1Error::InvalidInput(format!(
+                    "q has a component {} along axis {axis}, which is not periodic: there is no \
+                     dispersion in that direction",
+                    q.fractional[axis]
+                )));
+            }
+        }
         self.modes_of(&self.dynamical_matrix(q))
     }
 
     /// [`Self::modes`] on a dynamical matrix already built — with the LO–TO term, say.
     pub fn modes_of(&self, d: &CMatrix) -> Result<PhononModes> {
-        let eigen = hermitian_eigen(d)?;
         let n = 3 * self.nat;
-        let frequencies_cm = eigen
-            .values
+        // A real matrix has real eigenvectors, and in a degenerate level only a real solver is
+        // sure to return them.
+        let largest = d.re.as_slice().iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let real = d.im.as_slice().iter().all(|v| v.abs() <= 1.0e-12 * largest);
+        let (values, vectors_re, vectors_im) = if real {
+            let (values, vectors) = crate::linalg::symmetric_eigen(&d.re)?;
+            (values, vectors, Matrix::zeros(n, n))
+        } else {
+            let eigen = hermitian_eigen(d)?;
+            (eigen.values, eigen.vectors_re, eigen.vectors_im)
+        };
+        let frequencies_cm = values
             .iter()
             .map(|&lambda| {
                 if lambda >= 0.0 {
@@ -578,11 +753,12 @@ impl ForceConstants {
                 }
             })
             .collect();
-        let polarization = CMatrix {
+        let mut polarization = CMatrix {
             n,
-            re: eigen.vectors_re,
-            im: eigen.vectors_im,
+            re: vectors_re,
+            im: vectors_im,
         };
+        fix_phases(&mut polarization);
         let mut displacements = polarization.clone();
         for row in 0..n {
             // Row `3a + i` belongs to atom `a`, so the mass is the atom's, not the mode's.
@@ -855,5 +1031,22 @@ pub fn basis_size(molecule: &Molecule, params: &Am1Parameters) -> Result<usize> 
     Ok(Basis::build(molecule, params)?.nao)
 }
 
-/// Unused placeholder to keep `Vec3` imported for the supercell shift arithmetic.
-const _: Option<Vec3> = None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cells of a supercell are numbered as they are listed, each once.
+    #[test]
+    fn supercell_cells_are_in_order() {
+        for n in 0..6 * 6 * 6 {
+            let n = [n / 36 + 1, n / 6 % 6 + 1, n % 6 + 1];
+            let cells = supercell_cells(n);
+            assert_eq!(cells.len(), n.iter().product::<usize>());
+            for (k, (index, at)) in cells.into_iter().enumerate() {
+                let at = at.map(|x| x as usize);
+                assert_eq!((index, (at[0] * n[1] + at[1]) * n[2] + at[2]), (k, k));
+                assert!((0..3).all(|i| at[i] < n[i]));
+            }
+        }
+    }
+}

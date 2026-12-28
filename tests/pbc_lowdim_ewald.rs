@@ -16,7 +16,7 @@ use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water(offset: Vec3) -> Vec<Atom> {
     [
@@ -158,25 +158,15 @@ fn a_charged_chain_has_a_convergent_energy_under_the_stated_convention() {
 }
 
 #[test]
-fn a_charged_slab_records_whatever_it_actually_does() {
-    // Deliberately a measurement rather than an assertion of success.
-    //
-    // The Parry `h = 0` term is derived for a neutral cell; for a charged one the real-space
-    // sum's linear divergence is not cancelled and the answer should still move with the
-    // cutoff. If it does, that is the honest limit of the 2D treatment and the number belongs
-    // in the docs. If it does not, the reason needs finding rather than assuming.
+fn the_energy_of_a_charged_slab_does_not_depend_on_the_cutoff() {
+    // What it refers to is a convention, but the sum itself has converged.
     let (on, off) = scan(&water_slab(3.4), 1.0, 2, "+1 water slab, 2D");
     eprintln!(
         "      charged slab: {on:.3e} eV with the Parry sum, {off:.3e} eV without \
          (ratio {:.1}x)",
         off / on.max(1.0e-30)
     );
-    // Only the comparison is asserted. Whether the absolute number is small is the thing being
-    // measured, and it is reported above either way.
-    assert!(
-        on < off,
-        "the Parry sum should not make a charged slab worse: {on:.3e} vs {off:.3e}"
-    );
+    assert!(on < 1.0e-5, "{on:.3e} eV, and {off:.3e} without the sum");
 }
 
 #[test]
@@ -212,5 +202,55 @@ fn the_low_dimensional_forces_match_finite_differences() {
         }
         eprintln!("    {label}: max |analytic - FD| = {worst:.3e} eV/Bohr");
         assert!(worst < 1.0e-5, "{label} gradient mismatch {worst:.3e}");
+    }
+}
+
+/// A chain of ammonium ions, one, two or three to a cell. Each cell size used to have a zero of the
+/// potential of its own, 2 eV and more apart, and a cell relaxation found another repeat for each.
+#[test]
+fn a_charged_chain_does_not_depend_on_how_many_cells_are_one() {
+    let params = Am1Parameters::standard().unwrap();
+    let ion = [
+        (7, [0.0, 0.0, 0.0]),
+        (1, [0.6, 0.6, 0.6]),
+        (1, [-0.6, -0.6, 0.6]),
+        (1, [-0.6, 0.6, -0.6]),
+        (1, [0.6, -0.6, -0.6]),
+    ];
+    let mut first: Option<(f64, f64)> = None;
+    for n in 1..=3 {
+        let atoms = (0..n).flat_map(|i| {
+            ion.map(|(z, x)| Atom {
+                z,
+                position: Vec3::new(x[0] + 5.0 * i as f64, x[1], x[2]) * ANG,
+            })
+        });
+        let cell = Lattice::from_vectors(
+            Vec3::new(5.0 * n as f64, 0.0, 0.0) * ANG,
+            Vec3::new(0.0, 60.0, 0.0),
+            Vec3::new(0.0, 0.0, 60.0),
+            [true, false, false],
+        )
+        .unwrap();
+        let chain = Molecule::new(atoms.collect()).with_cell(cell);
+        let options = am1_rs::pbc::PbcOptions {
+            kmesh: am1_rs::pbc::KMesh::MonkhorstPack([6 / n, 1, 1]),
+            charge: n as f64,
+            ..Default::default()
+        };
+        let (r, g) = am1_rs::pbc::pbc_energy_and_gradient(&chain, &params, &options).unwrap();
+        let found = (r.total_ev / n as f64, g.stress.col[0].x);
+        let (energy, stress) = *first.get_or_insert(found);
+        assert!((found.0 - energy).abs() < 1.0e-4, "{n}: {found:?} {energy}");
+        assert!((found.1 - stress).abs() < 1.0e-5, "{n}: {found:?} {stress}");
+        let relax = am1_rs::pbc::PbcOptOptions {
+            relax_cell: true,
+            ..Default::default()
+        };
+        let refused = am1_rs::pbc::optimize_periodic(&chain, &params, &options, &relax);
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("no equilibrium cell"));
     }
 }

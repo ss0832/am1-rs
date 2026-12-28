@@ -18,7 +18,7 @@ use am1_rs::{run_am1, Am1Options, Am1Parameters, Molecule};
 /// eV per (e·Bohr) — the crate's field unit. 0.005 Hartree/(e·Bohr) is a strong but tractable
 /// field: large enough that the response is well above the finite-difference noise, small enough
 /// that the SCF is not driven anywhere pathological.
-const FIELD_STRENGTH: f64 = 0.005 * 27.21;
+const FIELD_STRENGTH: f64 = 0.005 * am1_rs::constants::AM1_EV;
 
 fn water() -> Molecule {
     Molecule::from_xyz_str(
@@ -61,7 +61,7 @@ fn a_zero_field_changes_nothing() {
 fn the_energy_derivative_with_respect_to_the_field_is_minus_the_dipole() {
     let params = Am1Parameters::standard().unwrap();
     let mol = water();
-    let h = 1.0e-4 * 27.21;
+    let h = 1.0e-4 * am1_rs::constants::AM1_EV;
 
     let zero = run_am1(&mol, &params, &options(Some(Vec3::zero()), 0.0, 1)).unwrap();
     // e·Bohr, the unit the field is conjugate to.
@@ -208,7 +208,7 @@ fn a_periodic_cell_with_a_field_is_an_error() {
     let text = err.to_string();
     eprintln!("    {text}");
     assert!(
-        text.contains("along a periodic direction"),
+        text.contains("periodic direction"),
         "expected a refusal naming the direction, got: {text}"
     );
 }

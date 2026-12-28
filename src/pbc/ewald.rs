@@ -35,21 +35,13 @@
 //! is being replaced. One reciprocal-space sum therefore serves every element pair, rather than
 //! one per `(element, element)` combination.
 //!
-//! ## What remains divergent, honestly
+//! ## What remains
 //!
-//! The `R⁻³` residual left in real space has a logarithmically divergent lattice sum in three
-//! dimensions, and neutrality does **not** rescue it. Expanding `η_ab² = ρ_a² + 2ρ_aρ_b + ρ_b²`
-//! and using `Σ_a Q_a = 0`:
-//!
-//! ```text
-//! Σ_ab Q_a Q_b η_ab² = 2 (Σ_a Q_a ρ_a)²
-//! ```
-//!
-//! which is a perfect square and generally non-zero. So a residual `ln(r_c)` dependence survives
-//! — measured at roughly 3 × 10⁻⁴ eV per doubling of the cutoff on a water chain, against the
-//! 400 eV this module removes. Removing it too would need the generalized Ewald machinery for an
-//! `R⁻³` kernel, with a `G = 0` logarithmic term and its matching self-energy. That is not
-//! implemented, and `docs/pbc.md` says so.
+//! The Klopman–Ohno kernel differs from `1/R` by `−η²/2R³`, whose lattice sum diverges logarithmically
+//! in three dimensions, and neutrality does **not** rescue it: with `Σ_a Q_a = 0`,
+//! `Σ_ab Q_a Q_b η_ab² = 2 (Σ_a Q_a ρ_a)²`, a perfect square. That tail is summed in
+//! `src/pbc/tail.rs`. The dipoles and quadrupoles beyond the pair list are in
+//! `src/pbc/surface.rs`.
 //!
 //! # Dimensionality
 //!
@@ -67,6 +59,7 @@ use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::neighbors::NeighborList;
 use crate::params::Am1Parameters;
+use crate::pbc::tail::KlopmanOhnoTail;
 use crate::system::Molecule;
 
 /// A prepared 3D Ewald sum for one lattice.
@@ -138,8 +131,8 @@ impl EwaldSum {
         // equidistant images and drops others — for a probe at the body centre of a cubic cell,
         // four of the eight nearest images survive and four do not, and the survivors do not
         // cancel against anything.
-        let diagonal = (lattice.cell.col[0] + lattice.cell.col[1] + lattice.cell.col[2]).norm();
-        let real_images = lattice.image_offsets(real_cutoff + diagonal);
+        let reach = 0.5 * lattice.cell.col.iter().map(|c| c.norm()).sum::<f64>();
+        let real_images = lattice.image_offsets(real_cutoff + reach);
         let four_pi = 4.0 * std::f64::consts::PI;
         let reciprocal = lattice
             .reciprocal_vectors_within(g_cutoff)
@@ -170,6 +163,7 @@ impl EwaldSum {
     /// For `r = 0` this is the potential an atom feels from **its own images** — the `T = 0`
     /// term is excluded and replaced by the Ewald self-energy `−2α/√π`.
     pub fn pair_potential(&self, r: Vec3) -> f64 {
+        let r = self.lattice.minimum_image(r);
         let is_self = r.norm() < 1.0e-10;
         let mut total = 0.0;
 
@@ -201,6 +195,7 @@ impl EwaldSum {
 
     /// Gradient of [`Self::pair_potential`] with respect to `r`.
     pub fn pair_potential_gradient(&self, r: Vec3) -> Vec3 {
+        let r = self.lattice.minimum_image(r);
         let two_over_sqrt_pi = 2.0 / std::f64::consts::PI.sqrt();
         let mut grad = Vec3::zero();
 
@@ -238,6 +233,7 @@ impl EwaldSum {
     ///
     /// and `∂²f/∂r_i∂r_j = f''(d) d̂_i d̂_j + f'(d) (δ_ij − d̂_i d̂_j)/d`.
     pub fn pair_potential_hessian(&self, r: Vec3) -> [[f64; 3]; 3] {
+        let r = self.lattice.minimum_image(r);
         let two_over_sqrt_pi = 2.0 / std::f64::consts::PI.sqrt();
         let mut h = [[0.0_f64; 3]; 3];
 
@@ -270,6 +266,13 @@ impl EwaldSum {
                 for j in 0..3 {
                     h[i][j] += c * gv[i] * gv[j];
                 }
+            }
+        }
+        if r.norm() < 1.0e-10 {
+            // The atom itself is not one of its own images. The curvature of its long-ranged
+            // half, `erf(αr)/r`, comes out just as `pair_potential` takes out its value.
+            for (i, row) in h.iter_mut().enumerate() {
+                row[i] += 4.0 * self.alpha.powi(3) / (3.0 * std::f64::consts::PI.sqrt());
             }
         }
         h
@@ -308,6 +311,22 @@ pub struct PhasedDelta {
     pub gradient: [C; 3],
     /// `∂²/∂r_i∂r_j`.
     pub hessian: [[C; 3]; 3],
+}
+
+impl PhasedDelta {
+    /// Multiply everything by `e^{iθ}`. A phased sum is only quasi-periodic in the separation,
+    /// `S(q; r + T) = e^{−iq·T} S(q; r)`, so one evaluated at a reduced separation has to be
+    /// turned back.
+    pub(crate) fn times_phase(&mut self, theta: f64) {
+        if theta == 0.0 {
+            return;
+        }
+        let (s, c) = theta.sin_cos();
+        let turn = |v: &mut C| *v = [c * v[0] - s * v[1], s * v[0] + c * v[1]];
+        turn(&mut self.value);
+        self.gradient.iter_mut().for_each(turn);
+        self.hessian.iter_mut().flatten().for_each(turn);
+    }
 }
 
 impl EwaldSum {
@@ -367,6 +386,7 @@ impl EwaldSum {
         let two_over_sqrt_pi = 2.0 / std::f64::consts::PI.sqrt();
         let mut out = PhasedDelta::default();
         let a = self.alpha;
+        let (r, home) = self.lattice.minimum_image_with_offset(r);
 
         // ---- real space: Σ_T e^{iq·T} erfc(α|r+T|)/|r+T| ----
         //
@@ -465,7 +485,12 @@ impl EwaldSum {
         // The Ewald self-energy, for the atom-with-its-own-images case. Also a constant.
         if exclude_self && r.norm() < 1.0e-10 {
             out.value[0] -= 2.0 * a / std::f64::consts::PI.sqrt();
+            // The curvature of the origin image's `erf(αr)/r`, taken out like its value.
+            for i in 0..3 {
+                out.hessian[i][i][0] += 4.0 * a.powi(3) / (3.0 * std::f64::consts::PI.sqrt());
+            }
         }
+        out.times_phase(-q_cart.dot(self.lattice.translation(home)));
         out
     }
 }
@@ -539,9 +564,12 @@ pub fn phased_delta(
 
 /// Cartesian `q` from fractional coordinates, using the same `2π` convention
 /// [`crate::pbc::kpoints::KPoint::phase`] does — so `e^{iq·T}` agrees between the two.
+///
+/// Only its part along the periodic directions: the reciprocal vectors of a slab whose vacuum
+/// vector is tilted have one along the normal, which says nothing about the slab.
 pub fn q_cartesian(lattice: &Lattice, fractional: [f64; 3]) -> Vec3 {
     let b = lattice.reciprocal_vectors_2pi();
-    b[0] * fractional[0] + b[1] * fractional[1] + b[2] * fractional[2]
+    lattice.periodic_component(b[0] * fractional[0] + b[1] * fractional[1] + b[2] * fractional[2])
 }
 
 /// The long-range `1/R` lattice sum, whichever dimensionality the cell has.
@@ -655,353 +683,6 @@ impl LongRangeKernel {
     }
 }
 
-/// Reference length (Bohr) at which the Klopman–Ohno `R⁻³` continuum tail is cut.
-///
-/// The lattice sum of `γ_η − 1/R` diverges logarithmically, so the tail has no value without a
-/// stated reference — the three-dimensional counterpart of the chain's line-charge convention, and
-/// declared for the same reason. See [`LongRangeMonopole::with_klopman_ohno_tail`].
-///
-/// What the choice does and does not affect: the `ln r_c` dependence cancels regardless, so a
-/// *cutoff* sweep is convention-free. What the reference shifts is the absolute energy, by
-/// `−(2π/V)(Σ_a Q_a ρ_a)² ln r_0` for a neutral cell. `1 Bohr` makes `ln r_0 = 0`, so this
-/// particular choice adds **nothing** and the correction is purely the removal of the cutoff
-/// dependence — which is why it is the one taken.
-pub const KLOPMAN_OHNO_REFERENCE: f64 = 1.0;
-
-/// The **Klopman–Ohno `R⁻³` tail** beyond the pair list, as a per-pair constant `ko[a][b]` in eV.
-///
-/// `None` when there is no cell, no volume, or no cutoff to sum beyond.
-///
-/// # What was missing
-///
-/// [`LongRangeMonopole::new`] corrects the `1/R` channel: the pair list summed it truncated, and
-/// `Δ` replaces that with the exact Ewald sum. But the pair list summed the *full* NDDO kernel
-/// `γ_η(R) = e²/√(R² + η²)`, not `1/R`, and the difference
-///
-/// ```text
-/// γ_η(R) − 1/R = −η²/(2R³) + 3η⁴/(8R⁵) − …
-/// ```
-///
-/// was left truncated at the real-space cutoff. `Σ_T |T|⁻³` diverges logarithmically in three
-/// dimensions, so that residual does not converge — `docs/scope.md` recorded it as "⛔ real-space;
-/// logarithmically divergent, 0.10 eV per unit `ln r_c`".
-///
-/// # It is not unfixable, and the coefficient is computable
-///
-/// Approximating the lattice beyond `r_c` by its continuum density `1/V`,
-///
-/// ```text
-/// Σ_{|T|>r_c} [γ_η − 1/R] ≈ (1/V)[ −2πη² ln(R/r_c) + 3πη⁴/(4 r_c²) ] + O(r_c⁻⁴)
-/// ```
-///
-/// The `ln R` is the divergence. In the **energy** its coefficient is
-/// `−(π/V) Σ_ab Q_a Q_b η_ab²`, and with `η_ab = ρ_a + ρ_b` that expands to
-/// `2 Q_tot Σ_a Q_a ρ_a² + 2 (Σ_a Q_a ρ_a)²` — so for a **neutral** cell the first term drops and
-/// the whole divergence is `−(2π/V) (Σ_a Q_a ρ_a)² ln R`. One computable scalar, always negative,
-/// which is why the measured drift had a consistent sign.
-///
-/// So this is the same situation as a charged chain, and it takes the same treatment: cut the
-/// continuum tail at a **stated reference length** [`KLOPMAN_OHNO_REFERENCE`] instead of at
-/// infinity. The `ln r_c` then cancels exactly between the truncated sum and the tail, and what
-/// remains depends on the declared reference rather than on the cutoff — which is the property
-/// worth having, and the one `tests/pbc_klopman_ohno_tail.rs` measures by sweeping `r_c`.
-///
-/// # Why it has no gradient
-///
-/// The tail's leading terms depend on `η_ab`, `r_c` and the cell volume — **not** on the pair
-/// separation `d`, because the expansion is in `d/|T|` with `|T| > r_c`. Its `d`-dependence first
-/// appears at `O(d²/r_c²)` relative, below the `O(r_c⁻⁴)` already dropped. So it shifts the energy
-/// and the Fock diagonal and contributes nothing to the forces at this order, which is stated here
-/// rather than left for a reader to infer from a zero.
-///
-/// # Why the continuum is not used all the way down to `r_c`
-///
-/// A first version replaced the *whole* sum beyond `r_c` by the integral above. That is only
-/// legitimate when many lattice repeats lie beyond `r_c`, and it failed in two regimes that the
-/// existing tests caught:
-///
-/// * **A dilute cell.** A water molecule in a 45 Bohr box with a 40 Bohr cutoff has its *nearest*
-///   image outside the cutoff. "Beyond `r_c` the lattice is a uniform density" is then a statement
-///   about six discrete neighbours, and it moved the image-dipole coefficient — a quantity with a
-///   known closed form, `−2π|p|²/3` — by 25 %.
-/// * **A chain or a slab.** `Σ_T |T|⁻³` *converges* in one and two dimensions; there is no
-///   logarithm to cancel, and applying the three-dimensional form is the dimensionality error
-///   `docs/scope.md` warns about elsewhere. A charged chain's energy moved by 3e-2 eV.
-///
-/// So the sum beyond `r_c` is taken **explicitly**, over the translations the pair list actually
-/// dropped, out to [`TAIL_DISCRETE_REACH`] times the cutoff — using the exact `γ_η − 1/R`, not its
-/// expansion — and only the remainder past that is continuum. The remainder is where the
-/// dimensionality enters, and it is a different integrand for a crystal, a slab and a chain.
-///
-/// The handover is **tapered** rather than sharp. A sharp one would make the energy jump by
-/// `γ_η(R) − 1/R` each time a translation crossed it under strain, which at `R = 120 Bohr` is
-/// `1.6e-4` eV — five orders above the stress tolerance. The taper is quintic, so value, first and
-/// second derivatives are continuous and the analytic stress and Hessian stay exact. At the *inner*
-/// edge, `|T| = r_c`, no taper is needed: a translation crossing there leaves the pair list and
-/// enters this sum carrying the same `γ_η`, and the `1/R` half is in the Ewald sum either way, so
-/// the two cancel to the `O(d/|T|)` at which this expansion is taken anyway.
-///
-/// # Why the same constant is used at every `q`
-///
-/// The response ([`crate::pbc::dfpt`]) needs the tail at finite `q`, where the sum is
-/// `Σ_{|T|>r_c} e^{iq·T}/|T|³` and converges. In the same continuum approximation,
-///
-/// ```text
-/// (1/V) ∫_{r>r_c} e^{iq·r}/r³ d³r = (4π/V) ∫_{q r_c}^∞ sin x / x² dx
-///                                 = (4π/V) [ sin(z)/z − Ci(z) ],   z = q r_c
-///                                 = −(4π/V) ln r_c − (4π/V)[ ln q − 1 + γ ] + O(z²)
-/// ```
-///
-/// The **cutoff-dependent part, `−(4π/V) ln r_c`, does not depend on `q`.** That is the part this
-/// correction exists to remove, so adding the `q = 0` constant at every `q` removes the truncation
-/// dependence at every `q`, and it is what makes `D(q = 0)` equal the `q = 0` Hessian — the two are
-/// the same number and `tests/pbc_dfpt.rs` requires them to agree to `1e-6` relative.
-///
-/// What is *not* captured is the remaining `−(4π/V) ln(q r_0)`, a genuine but weak non-analyticity
-/// at `q → 0`: weaker than the monopole's own `4π/(V q²)`, which is the LO–TO discontinuity and
-/// *is* treated exactly. `docs/scope.md` records it as the tail's remaining approximation.
-///
-/// # Declared cutoff, not the largest retained translation
-///
-/// `cutoff` is the **declared** real-space cutoff. Using `max |T|` over the retained set instead is
-/// tempting — it is the honest boundary of what was actually summed — but the retained set changes
-/// discretely as the cell strains, so `max |T|` jitters and `ln(r_0 / max|T|)` is not a smooth
-/// function of strain. Built that way the stress missed its finite difference by `4.5e-7`
-/// eV/Bohr³ where the tolerance is `1e-8`. The declared cutoff is strain-independent, which makes
-/// the tail exactly `∝ 1/V` and its strain derivative exactly
-/// [`LongRangeMonopole::klopman_ohno_strain`].
-pub(crate) fn klopman_ohno_tail_matrix(
-    molecule: &Molecule,
-    params: &Am1Parameters,
-    cutoff: f64,
-) -> Result<Option<KlopmanOhnoTail>> {
-    let Some(lattice) = molecule.cell else {
-        return Ok(None);
-    };
-    if lattice.n_periodic() == 0 || lattice.measure() < 1.0e-12 || cutoff < 1.0e-6 {
-        return Ok(None);
-    }
-
-    // One entry per *element*, not per atom: the tail depends on the pair only through
-    // `η_ab = ρ⁰_a + ρ⁰_b`, so a system of `n` atoms over `k` elements needs `k(k+1)/2` lattice
-    // sums rather than `n²` of them. With `k ≤ 10` in practice this is what keeps an explicit sum
-    // over ~10⁴ translations affordable at every geometry.
-    let mut elements: Vec<u8> = molecule.atoms.iter().map(|a| a.z).collect();
-    elements.sort_unstable();
-    elements.dedup();
-    let kind: Vec<usize> = molecule
-        .atoms
-        .iter()
-        .map(|a| elements.binary_search(&a.z).expect("element was collected"))
-        .collect();
-    let rho: Vec<f64> = elements
-        .iter()
-        .map(|z| params.element(*z).map(|e| e.rho0))
-        .collect::<Result<Vec<_>>>()?;
-
-    // From the **declared** cutoff and nothing else — in particular not from the cell.
-    //
-    // Keying it to the cell instead is tempting, because how good the continuum remainder is
-    // depends on how many lattice repeats it covers, not on how many cutoffs. But then the handover
-    // radius moves under strain, translations slide through the taper window, and the analytic
-    // strain derivative would have to carry all of that. Measured, with `r_outer` at ten repeats of
-    // a water chain: the true `dE/dε` was 1.9 eV per unit strain and the analytic term reported
-    // 8e-6, putting the open-shell stress 1.0e-1 eV/Bohr³ from its finite difference. A declared
-    // length has no strain derivative, which is the same reason `cutoff` itself is the declared one.
-    let r_outer = TAIL_DISCRETE_REACH * cutoff;
-    let r_inner = TAIL_TAPER_START * r_outer;
-    // The translations the pair list dropped, out to where the continuum takes over.
-    let dropped: Vec<Vec3> = lattice
-        .image_offsets(r_outer)
-        .into_iter()
-        .map(|o| lattice.translation(o))
-        .filter(|t| t.norm() > cutoff)
-        .collect();
-
-    // `∫ (1 − w(r)) r^{-n} dr` from `r_inner` to infinity, for the powers each dimensionality
-    // needs. Computed once — they carry no `η`.
-    let moment = |n: i32| taper_complement_moment(n, r_inner, r_outer);
-    let (m1, m3) = (moment(1), moment(3));
-    let measure = lattice.measure();
-    let pi = std::f64::consts::PI;
-    // `C_η = c2·(−η²/2) + c4·(3η⁴/8)`, the continuum remainder past `r_inner`.
-    let (c2, c4) = match lattice.n_periodic() {
-        // `∫ … 4πr² dr`, and the `r⁻¹` moment is the logarithm the reference length regularizes.
-        3 => (
-            4.0 * pi * (m1 + (KLOPMAN_OHNO_REFERENCE / r_outer).ln()) / measure,
-            4.0 * pi * m3 / measure,
-        ),
-        // `∫ … 2πr dr` — convergent, so no reference length appears.
-        2 => (
-            2.0 * pi * moment(2) / measure,
-            2.0 * pi * moment(4) / measure,
-        ),
-        // `∫ … 2 dr` along the chain — convergent likewise.
-        _ => (2.0 * m3 / measure, 2.0 * moment(5) / measure),
-    };
-
-    let n_kind = elements.len();
-    let mut value = vec![0.0; n_kind * n_kind];
-    let mut strain = vec![[[0.0; 3]; 3]; n_kind * n_kind];
-    // `d(ln measure)/dε_αβ` is the projector onto the periodic directions: `δ_αβ` for a crystal,
-    // the in-plane projector for a slab, `û_α û_β` for a chain.
-    let projector = lattice.periodic_projector();
-
-    for i in 0..n_kind {
-        for j in i..n_kind {
-            let eta2 = (rho[i] + rho[j]) * (rho[i] + rho[j]);
-            let mut acc = c2 * (-0.5 * eta2) + c4 * (0.375 * eta2 * eta2);
-            let mut acc_strain = [[0.0; 3]; 3];
-            for (alpha, row) in acc_strain.iter_mut().enumerate() {
-                for (beta, s) in row.iter_mut().enumerate() {
-                    *s = -projector[alpha][beta] * acc;
-                }
-            }
-            for t in &dropped {
-                let r = t.norm();
-                let (w, dw) = quintic_switch(r, r_inner, r_outer);
-                if w == 0.0 {
-                    continue;
-                }
-                // The exact residual `γ_η(R) − 1/R`, not its expansion: at the inner edge this has
-                // to be what the pair list dropped, or the two do not cancel there.
-                let g = 1.0 / (r * r + eta2).sqrt() - 1.0 / r;
-                let dg = -r / (r * r + eta2).powf(1.5) + 1.0 / (r * r);
-                acc += w * g;
-                // `d|T|/dε_αβ = T_α T_β / |T|` under a homogeneous strain.
-                let radial = (dw * g + w * dg) / r;
-                let tv = [t.x, t.y, t.z];
-                for (alpha, row) in acc_strain.iter_mut().enumerate() {
-                    for (beta, s) in row.iter_mut().enumerate() {
-                        *s += radial * tv[alpha] * tv[beta];
-                    }
-                }
-            }
-            value[i * n_kind + j] = AM1_EV * acc;
-            value[j * n_kind + i] = AM1_EV * acc;
-            for (alpha, row) in acc_strain.iter().enumerate() {
-                for (beta, s) in row.iter().enumerate() {
-                    strain[i * n_kind + j][alpha][beta] = AM1_EV * s;
-                    strain[j * n_kind + i][alpha][beta] = AM1_EV * s;
-                }
-            }
-        }
-    }
-
-    Ok(Some(KlopmanOhnoTail {
-        kind,
-        n_kind,
-        value,
-        strain,
-    }))
-}
-
-/// The Klopman–Ohno tail for one geometry, stored per **element pair**.
-///
-/// `nat × nat` would be the obvious layout and is what `Δ` itself uses, but the tail depends on the
-/// pair only through `η_ab = ρ⁰_a + ρ⁰_b`. Storing it per element pair keeps the strain derivative
-/// — nine numbers per entry — from being `9 nat²` doubles, which at a thousand atoms would have
-/// been 576 MB for a term worth a few meV.
-#[derive(Clone, Debug)]
-pub(crate) struct KlopmanOhnoTail {
-    /// Element index of each atom, into the `n_kind × n_kind` tables.
-    kind: Vec<usize>,
-    n_kind: usize,
-    /// `ko` for an element pair, in eV.
-    value: Vec<f64>,
-    /// `∂ko/∂ε_αβ` for an element pair, in eV.
-    strain: Vec<[[f64; 3]; 3]>,
-}
-
-impl KlopmanOhnoTail {
-    #[inline]
-    fn at(&self, a: usize, b: usize) -> usize {
-        self.kind[a] * self.n_kind + self.kind[b]
-    }
-
-    #[inline]
-    pub(crate) fn value(&self, a: usize, b: usize) -> f64 {
-        self.value[self.at(a, b)]
-    }
-
-    /// `½ Σ_ab Q_a Q_b ∂ko_ab/∂ε_αβ` — the tail's contribution to `∂E/∂ε`.
-    pub(crate) fn strain_energy(&self, charges: &[f64]) -> [[f64; 3]; 3] {
-        let mut out = [[0.0; 3]; 3];
-        for (a, qa) in charges.iter().enumerate() {
-            for (b, qb) in charges.iter().enumerate() {
-                let block = &self.strain[self.at(a, b)];
-                let w = 0.5 * qa * qb;
-                for (alpha, row) in out.iter_mut().enumerate() {
-                    for (beta, s) in row.iter_mut().enumerate() {
-                        *s += w * block[alpha][beta];
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Translations out to this multiple of the real-space cutoff are summed explicitly.
-///
-/// Three puts the handover at `3 r_c`, where `γ_η − 1/R` has fallen by a factor of 27 from its
-/// value at the cutoff and the continuum approximation to the remainder is correspondingly better.
-/// The cost is the number of lattice points inside that radius, which for a dense cell is `~10⁴`
-/// and for a dilute one is a handful — the expensive case is the one where the approximation was
-/// already good, and the cheap case is the one that needed the explicit sum.
-const TAIL_DISCRETE_REACH: f64 = 3.0;
-
-/// Fraction of the handover radius at which the taper onto the continuum begins.
-const TAIL_TAPER_START: f64 = 0.8;
-
-/// Quintic switch: `1` below `a`, `0` above `b`, and its derivative.
-///
-/// The same smoothstep as [`crate::hamiltonian::exchange_taper`] and for the same reason — value,
-/// first and second derivatives continuous, so an analytic gradient, stress and Hessian all stay
-/// valid across it — but returning the derivative, which the tail's strain term needs.
-#[inline]
-fn quintic_switch(r: f64, a: f64, b: f64) -> (f64, f64) {
-    if r <= a {
-        return (1.0, 0.0);
-    }
-    if r >= b {
-        return (0.0, 0.0);
-    }
-    let width = b - a;
-    let x = (r - a) / width;
-    let s = x * x * x * (10.0 + x * (-15.0 + 6.0 * x));
-    let ds = 30.0 * x * x * (1.0 - x) * (1.0 - x) / width;
-    (1.0 - s, -ds)
-}
-
-/// `∫_a^∞ (1 − w(r)) r^{-n} dr`, with `w` the switch of [`quintic_switch`].
-///
-/// Splits at `b`: above it `w = 0` and the integral is elementary (`ln` for `n = 1`, a power
-/// otherwise); between `a` and `b` it is done by composite Simpson. The integrand there is a
-/// quintic over a power, smooth and bounded, and this runs once per dimensionality rather than
-/// once per pair, so the panel count is set for accuracy and not for speed.
-///
-/// For `n = 1` the elementary part diverges and only the `[a, b]` piece is returned; the caller
-/// supplies `ln(r₀ / b)` from [`KLOPMAN_OHNO_REFERENCE`]. That is the one place a convention
-/// enters, and it enters in exactly one dimensionality — three.
-fn taper_complement_moment(n: i32, a: f64, b: f64) -> f64 {
-    const PANELS: usize = 1024;
-    let h = (b - a) / PANELS as f64;
-    let f = |r: f64| (1.0 - quintic_switch(r, a, b).0) * r.powi(-n);
-    let mut sum = f(a) + f(b);
-    for k in 1..PANELS {
-        let r = a + h * k as f64;
-        sum += if k % 2 == 1 { 4.0 } else { 2.0 } * f(r);
-    }
-    let near = sum * h / 3.0;
-    let far = if n == 1 {
-        0.0 // the caller adds `ln(r₀ / b)`
-    } else {
-        b.powi(1 - n) / (n - 1) as f64
-    };
-    near + far
-}
-
 /// Images summed explicitly on each side of a chain before the analytic tail takes over.
 ///
 /// The answer does not depend on it — that is asserted in [`crate::pbc::ewald1d`] — so this is a
@@ -1050,6 +731,8 @@ pub fn net_charges(
 /// total is `α`-independent, and it is checked as such — a stress that moved with `α` would mean
 /// a term had been dropped.
 pub fn pair_potential_strain(ewald: &EwaldSum, r: Vec3) -> [[f64; 3]; 3] {
+    // Periodic under strain too, since `r` and the lattice deform together.
+    let r = ewald.lattice.minimum_image(r);
     let two_over_sqrt_pi = 2.0 / std::f64::consts::PI.sqrt();
     let mut s = [[0.0_f64; 3]; 3];
 
@@ -1185,6 +868,18 @@ pub fn delta_hessian(
     h
 }
 
+fn separation(molecule: &Molecule, a: usize, b: usize) -> Vec3 {
+    molecule.atoms[b].position - molecule.atoms[a].position
+}
+
+fn add_block(to: &mut [[f64; 3]; 3], block: &[[f64; 3]; 3], weight: f64) {
+    for (row, add) in to.iter_mut().zip(block) {
+        for (v, x) in row.iter_mut().zip(add) {
+            *v += weight * x;
+        }
+    }
+}
+
 /// The long-range monopole correction `Δ_ab`, in **eV**, for every atom pair.
 ///
 /// `Δ_ab = e² [ φ^Ewald(R_ab) − Σ_{T ∈ pair list} 1/|R_ab + T| ]`: what the Ewald sum says the
@@ -1198,23 +893,20 @@ pub fn delta_hessian(
 pub struct LongRangeMonopole {
     /// `nat × nat`, eV.
     pub delta: Matrix,
-    /// The Klopman–Ohno `R⁻³` tail's share of [`Self::delta`], when it is included.
-    ///
-    /// Kept separately because its **strain** derivative is different from the rest's. The Ewald
-    /// part is a function of the pair separation and its virial is the ordinary pair virial; the
-    /// tail is not a function of separation at all, so the pair expression has no term for it. It
-    /// strains through the cell measure and through the lengths of the translations it sums, which
-    /// [`KlopmanOhnoTail::strain_energy`] carries.
-    ///
-    /// Storing it apart is what stops the stress from being wrong: a first attempt folded the tail
-    /// into `delta` and left the virial to the pair expression. The result passed the *gradient*
-    /// finite difference — correctly, since the tail has no position dependence — and failed the
-    /// *stress* one by 4.5e-6 eV/Bohr³, which is `E_tail/V` on that cell.
-    pub(crate) klopman_ohno: Option<KlopmanOhnoTail>,
+    /// The same correction for the hybrid dipoles; see [`crate::pbc::surface`].
+    pub(crate) surface: Option<crate::pbc::surface::SurfaceTerm>,
+    lattice: Lattice,
+    /// What the pair list summed.
+    translations: Vec<ImageOffset>,
+    pub(crate) kernel: LongRangeKernel,
+    /// What the pair list left out of `γ_η − 1/R`; see [`crate::pbc::tail`].
+    tail: Option<KlopmanOhnoTail>,
 }
 
 impl LongRangeMonopole {
-    /// Build the correction for `molecule` against the translations `neighbors` actually used.
+    /// The correction of the monopoles alone, for `molecule` against the translations `neighbors`
+    /// used. `tail` adds what the Klopman–Ohno kernel is beyond them; the pair list's cutoff goes
+    /// with it.
     ///
     /// The pair list is passed in rather than rebuilt, because the correction is defined
     /// *relative to it*: it must subtract exactly the translations that were already summed, or
@@ -1222,130 +914,120 @@ impl LongRangeMonopole {
     pub fn new(
         molecule: &Molecule,
         neighbors: &NeighborList,
-        ewald: &LongRangeKernel,
+        kernel: LongRangeKernel,
+        tail: Option<(&Am1Parameters, f64)>,
     ) -> Result<Self> {
         let nat = molecule.atoms.len();
         let lattice = molecule
             .cell
             .ok_or_else(|| Am1Error::InvalidInput("the Ewald correction needs a cell".into()))?;
-        let mut delta = Matrix::zeros(nat, nat);
-
+        let tail = match tail {
+            Some((params, cutoff)) => KlopmanOhnoTail::new(molecule, params, cutoff)?,
+            None => None,
+        };
+        let mut me = Self {
+            delta: Matrix::zeros(nat, nat),
+            surface: None,
+            lattice,
+            translations: neighbors.translations.clone(),
+            kernel,
+            tail,
+        };
         use rayon::prelude::*;
-        let rows: Vec<Vec<f64>> = (0..nat)
-            .into_par_iter()
-            .map(|a| {
-                let mut row = vec![0.0; nat];
-                for (b, value) in row.iter_mut().enumerate() {
-                    let r = molecule.atoms[b].position - molecule.atoms[a].position;
-                    let mut truncated = 0.0;
-                    for offset in &neighbors.translations {
-                        let d = r + lattice.translation(*offset);
-                        let dist = d.norm();
-                        if dist < 1.0e-10 {
-                            continue; // the atom itself, at T = 0
-                        }
-                        truncated += 1.0 / dist;
-                    }
-                    *value = AM1_EV * (ewald.pair_potential(r) - truncated);
-                }
-                row
-            })
+        let pairs: Vec<(usize, usize)> = (0..nat)
+            .flat_map(|a| (a..nat).map(move |b| (a, b)))
             .collect();
-
-        for (a, row) in rows.iter().enumerate() {
-            for (b, v) in row.iter().enumerate() {
-                delta[(a, b)] = *v;
-            }
+        let values: Vec<f64> = pairs
+            .par_iter()
+            .map(|&(a, b)| me.pair_value(a, b, separation(molecule, a, b)))
+            .collect();
+        for (&(a, b), v) in pairs.iter().zip(&values) {
+            me.delta[(a, b)] = *v;
+            me.delta[(b, a)] = *v;
         }
-        Ok(Self {
-            delta,
-            klopman_ohno: None,
-        })
+        Ok(me)
     }
 
-    /// `∂/∂ε_αβ` of the Klopman–Ohno tail's energy (eV).
-    ///
-    /// Zero when the tail is not included. See `Self::klopman_ohno` for why this is separate from
-    /// the pair virial.
-    pub fn klopman_ohno_strain(&self, charges: &[f64]) -> [[f64; 3]; 3] {
-        match &self.klopman_ohno {
-            Some(ko) => ko.strain_energy(charges),
-            None => [[0.0; 3]; 3],
-        }
+    fn pair_value(&self, a: usize, b: usize, d: Vec3) -> f64 {
+        let truncated: f64 = self
+            .translations
+            .iter()
+            .map(|offset| (d + self.lattice.translation(*offset)).norm())
+            // The atom itself, at T = 0, is not an image of itself.
+            .filter(|dist| *dist >= 1.0e-10)
+            .map(|dist| 1.0 / dist)
+            .sum();
+        let tail = self.tail.as_ref().map_or(0.0, |t| t.value(a, b, d));
+        AM1_EV * (self.kernel.pair_potential(d) - truncated) + tail
     }
 
-    // (the tail itself is the free function `klopman_ohno_tail_matrix`, below the impl)
+    /// `∂Δ_ab/∂d` at `d = R_b − R_a`, eV/Bohr.
+    pub(crate) fn pair_gradient(&self, a: usize, b: usize, d: Vec3) -> Vec3 {
+        let g = delta_gradient(d, &self.lattice, &self.translations, &self.kernel);
+        self.tail.as_ref().map_or(g, |t| g + t.gradient(a, b, d))
+    }
 
-    /// Add the analytic **Klopman–Ohno `R⁻³` tail** to `Δ`, and keep it for the strain derivative.
-    ///
-    /// The tail itself, and why it exists, is `klopman_ohno_tail_matrix`. What is here is only
-    /// where it is stored: separately from `Δ`, because `Δ`'s strain derivative is taken from the
-    /// Ewald kernel and the tail's is not — see [`Self::klopman_ohno_strain`].
-    pub fn with_klopman_ohno_tail(
-        mut self,
+    fn pair_hessian(&self, a: usize, b: usize, d: Vec3) -> [[f64; 3]; 3] {
+        let mut h = delta_hessian(d, &self.lattice, &self.translations, &self.kernel);
+        if let Some(t) = &self.tail {
+            add_block(&mut h, &t.hessian(a, b, d), 1.0);
+        }
+        h
+    }
+
+    fn pair_strain(&self, a: usize, b: usize, d: Vec3) -> [[f64; 3]; 3] {
+        let mut s = delta_strain(d, &self.lattice, &self.translations, &self.kernel);
+        if let Some(t) = &self.tail {
+            add_block(&mut s, &t.strain(a, b, d), 1.0);
+        }
+        s
+    }
+
+    /// `Δ_ab` with every image carrying `e^{iq·T}`, and its derivatives.
+    pub(crate) fn pair_phased(&self, q_cart: Vec3, a: usize, b: usize, d: Vec3) -> PhasedDelta {
+        let mut out = phased_delta(
+            q_cart,
+            d,
+            &self.lattice,
+            &self.translations,
+            &self.kernel,
+            a == b,
+        );
+        if let Some(t) = &self.tail {
+            t.add_phased(&mut out, q_cart, a, b, d);
+        }
+        out
+    }
+
+    /// Every long-range correction the energy carries: the monopole sum, the Klopman–Ohno tail
+    /// when `tail_cutoff` is given, and the hybrid-dipole sum. This is what the SCF and **all** of
+    /// its derivatives are built from. `None` for a molecule, which has no lattice sum to correct,
+    /// or when `enabled` is off.
+    pub fn for_model(
         molecule: &Molecule,
         params: &Am1Parameters,
-        cutoff: f64,
-    ) -> Result<Self> {
-        let Some(ko) = klopman_ohno_tail_matrix(molecule, params, cutoff)? else {
-            return Ok(self);
+        basis: &crate::basis::Basis,
+        neighbors: &NeighborList,
+        enabled: bool,
+        tail_cutoff: Option<f64>,
+    ) -> Result<Option<Self>> {
+        let Some(cell) = molecule.cell.filter(|c| enabled && c.n_periodic() >= 1) else {
+            return Ok(None);
         };
-        for a in 0..self.delta.rows {
-            for b in 0..self.delta.cols {
-                self.delta[(a, b)] += ko.value(a, b);
-            }
-        }
-        self.klopman_ohno = Some(ko);
-        Ok(self)
-    }
-
-    /// Build the correction and its machinery for `molecule`, or `None` when it does not apply.
-    ///
-    /// Applies in **every** periodic dimensionality — [`LongRangeKernel::for_lattice`] dispatches
-    /// to the 3D Ewald sum, the 2D Parry sum or the 1D regularized chain sum — and to a molecule
-    /// not at all, since there is no lattice sum to correct. Returning `None` rather than erroring
-    /// is what lets `ewald: true` stay the default without making a molecule an error the caller
-    /// did not ask for.
-    ///
-    /// > **Corrected in 0.2.2.** This said "applies only to a fully three-dimensional cell ... a
-    /// > slab or a chain would need a reciprocal sum this module does not implement", which
-    /// > contradicted the code below and `LongRangeKernel`, both of which have handled 1D and 2D
-    /// > since 0.2.0. What *is* three-dimensional only is the **phased** kernel
-    /// > ([`EwaldSum::phased_pair_potential`]) that the DFPT response needs.
-    pub fn for_molecule(
-        molecule: &Molecule,
-        neighbors: &NeighborList,
-        enabled: bool,
-    ) -> Result<Option<(Self, LongRangeKernel)>> {
-        Self::for_molecule_with(molecule, None, neighbors, enabled)
-    }
-
-    /// [`Self::for_molecule`], optionally including the Klopman–Ohno `R⁻³` tail.
-    ///
-    /// `params` is `Some` when the tail is wanted — it needs each element's `ρ⁰` — and `None` to
-    /// leave it out, which is what lets `tests/pbc_klopman_ohno_tail.rs` measure the cutoff drift
-    /// with and without rather than assert it away.
-    pub fn for_molecule_with(
-        molecule: &Molecule,
-        params: Option<(&Am1Parameters, f64)>,
-        neighbors: &NeighborList,
-        enabled: bool,
-    ) -> Result<Option<(Self, LongRangeKernel)>> {
-        match (enabled, molecule.cell) {
-            (true, Some(cell)) if cell.n_periodic() >= 1 => {
-                match LongRangeKernel::for_lattice(&cell)? {
-                    Some(kernel) => {
-                        let mut monopole = Self::new(molecule, neighbors, &kernel)?;
-                        if let Some((p, cutoff)) = params {
-                            monopole = monopole.with_klopman_ohno_tail(molecule, p, cutoff)?;
-                        }
-                        Ok(Some((monopole, kernel)))
-                    }
-                    None => Ok(None),
-                }
-            }
-            _ => Ok(None),
-        }
+        let Some(kernel) = LongRangeKernel::for_lattice(&cell)? else {
+            return Ok(None);
+        };
+        let tail = tail_cutoff.map(|cutoff| (params, cutoff));
+        let mut me = Self::new(molecule, neighbors, kernel, tail)?;
+        me.surface = crate::pbc::surface::SurfaceTerm::new(
+            molecule,
+            params,
+            basis,
+            &neighbors.translations,
+            &me.kernel,
+            tail_cutoff,
+        )?;
+        Ok(Some(me))
     }
 
     /// `∂/∂R_c` of `½ Σ_ab Q_a Q_b Δ_ab`, in eV/Bohr, one entry per atom.
@@ -1364,75 +1046,41 @@ impl LongRangeMonopole {
     ///
     /// This is the **Hellmann–Feynman** part only, which is the whole gradient at a converged
     /// SCF: the density-response term vanishes because the energy is stationary in `P`.
-    pub fn energy_gradient(
-        molecule: &Molecule,
-        neighbors: &NeighborList,
-        ewald: &LongRangeKernel,
-        charges: &[f64],
-    ) -> Result<Vec<Vec3>> {
-        let lattice = molecule
-            .cell
-            .ok_or_else(|| Am1Error::InvalidInput("the Ewald correction needs a cell".into()))?;
+    pub fn energy_gradient(&self, molecule: &Molecule, charges: &[f64]) -> Vec<Vec3> {
         let nat = molecule.atoms.len();
         use rayon::prelude::*;
-        let grad: Vec<Vec3> = (0..nat)
+        (0..nat)
             .into_par_iter()
             .map(|c| {
                 let mut acc = Vec3::zero();
-                for b in 0..nat {
-                    if b == c {
-                        continue;
-                    }
-                    let r = molecule.atoms[b].position - molecule.atoms[c].position;
-                    acc += delta_gradient(r, &lattice, &neighbors.translations, ewald) * charges[b];
+                for b in (0..nat).filter(|b| *b != c) {
+                    acc += self.pair_gradient(c, b, separation(molecule, c, b)) * charges[b];
                 }
                 acc * (-charges[c])
             })
-            .collect();
-        Ok(grad)
+            .collect()
     }
 
     /// `∂/∂ε_αβ` of `½ Σ_ab Q_a Q_b Δ_ab`, in eV — the virial the periodic stress needs.
     ///
     /// Divide by the cell measure to get a stress. The `a = b` diagonal is included: strain
     /// changes an atom's interaction with its own images even though translation does not.
-    pub fn energy_strain(
-        molecule: &Molecule,
-        neighbors: &NeighborList,
-        ewald: &LongRangeKernel,
-        charges: &[f64],
-    ) -> Result<[[f64; 3]; 3]> {
-        let lattice = molecule
-            .cell
-            .ok_or_else(|| Am1Error::InvalidInput("the Ewald correction needs a cell".into()))?;
+    pub fn energy_strain(&self, molecule: &Molecule, charges: &[f64]) -> [[f64; 3]; 3] {
         let nat = molecule.atoms.len();
         use rayon::prelude::*;
-        let rows: Vec<[[f64; 3]; 3]> = (0..nat)
-            .into_par_iter()
-            .map(|a| {
-                let mut acc = [[0.0_f64; 3]; 3];
-                for b in 0..nat {
-                    let r = molecule.atoms[b].position - molecule.atoms[a].position;
-                    let s = delta_strain(r, &lattice, &neighbors.translations, ewald);
-                    let w = 0.5 * charges[a] * charges[b];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            acc[i][j] += w * s[i][j];
-                        }
-                    }
-                }
-                acc
-            })
+        let pairs: Vec<(usize, usize)> = (0..nat)
+            .flat_map(|a| (a..nat).map(move |b| (a, b)))
             .collect();
-        let mut total = [[0.0_f64; 3]; 3];
-        for r in rows {
-            for i in 0..3 {
-                for j in 0..3 {
-                    total[i][j] += r[i][j];
-                }
-            }
+        let blocks: Vec<[[f64; 3]; 3]> = pairs
+            .par_iter()
+            .map(|&(a, b)| self.pair_strain(a, b, separation(molecule, a, b)))
+            .collect();
+        let mut total = [[0.0; 3]; 3];
+        for (&(a, b), block) in pairs.iter().zip(&blocks) {
+            let twice = if a == b { 0.5 } else { 1.0 };
+            add_block(&mut total, block, twice * charges[a] * charges[b]);
         }
-        Ok(total)
+        total
     }
 
     /// `∂²/∂R_c∂R_d` of `½ Σ_ab Q_a Q_b Δ_ab`, in eV/Bohr², as `(c, d, block)` triples.
@@ -1442,15 +1090,7 @@ impl LongRangeMonopole {
     ///
     /// Like [`Self::energy_gradient`] this is the fixed-charge part. The response of the charges
     /// to the displacement enters through the CPHF, via the perturbed Fock matrix.
-    pub fn energy_hessian(
-        molecule: &Molecule,
-        neighbors: &NeighborList,
-        ewald: &LongRangeKernel,
-        charges: &[f64],
-    ) -> Result<Vec<HessianBlock>> {
-        let lattice = molecule
-            .cell
-            .ok_or_else(|| Am1Error::InvalidInput("the Ewald correction needs a cell".into()))?;
+    pub fn energy_hessian(&self, molecule: &Molecule, charges: &[f64]) -> Vec<HessianBlock> {
         let _t = crate::timing::Timer::start("ewald:hessian");
         let nat = molecule.atoms.len();
         use rayon::prelude::*;
@@ -1469,10 +1109,7 @@ impl LongRangeMonopole {
             .collect();
         let hessians: Vec<[[f64; 3]; 3]> = pairs
             .par_iter()
-            .map(|&(c, b)| {
-                let r = molecule.atoms[b].position - molecule.atoms[c].position;
-                delta_hessian(r, &lattice, &neighbors.translations, ewald)
-            })
+            .map(|&(c, b)| self.pair_hessian(c, b, separation(molecule, c, b)))
             .collect();
 
         let mut diagonals = vec![[[0.0_f64; 3]; 3]; nat];
@@ -1494,7 +1131,7 @@ impl LongRangeMonopole {
         for (c, diagonal) in diagonals.into_iter().enumerate() {
             out.push((c, c, diagonal));
         }
-        Ok(out)
+        out
     }
 
     /// Core–core contribution `½ Σ_ab Z_a Z_b Δ_ab`, eV.
@@ -1669,248 +1306,5 @@ mod tests {
         .unwrap();
         let err = EwaldSum::new(&slab, 0.3, 1.0e-12).unwrap_err();
         assert!(err.to_string().contains("three-dimensional"));
-    }
-}
-
-#[cfg(test)]
-mod tail_component_tests {
-    use super::*;
-
-    /// The quintic switch is `C²` at both ends, which is the whole reason it is a quintic.
-    ///
-    /// Value, first and second derivative all have to be continuous there: the energy is
-    /// differentiated once for the force and twice for the Hessian and the stress, and a switch
-    /// that is only `C¹` puts a step in the second derivative exactly where the handover is. The
-    /// derivative is checked against a central difference of the value, so the analytic `dw` and
-    /// the `w` it claims to differentiate cannot drift apart.
-    #[test]
-    fn the_quintic_switch_is_twice_differentiable_at_both_ends() {
-        let (a, b) = (8.0_f64, 10.0);
-        for edge in [a, b] {
-            let h = 1.0e-4;
-            let (w_in, d_in) = quintic_switch(edge - h, a, b);
-            let (w_out, d_out) = quintic_switch(edge + h, a, b);
-            let (w_at, d_at) = quintic_switch(edge, a, b);
-            // Value.
-            assert!(
-                (w_in - w_at).abs() < 1.0e-8 && (w_out - w_at).abs() < 1.0e-8,
-                "the switch jumps at {edge}: {w_in} / {w_at} / {w_out}"
-            );
-            // First derivative: zero at both ends, and continuous across them.
-            assert!(
-                d_at.abs() < 1.0e-12 && d_in.abs() < 1.0e-6 && d_out.abs() < 1.0e-6,
-                "the switch's slope is not zero at {edge}: {d_in} / {d_at} / {d_out}"
-            );
-            // Second derivative. It vanishes *at* the edge and rises linearly away from it —
-            // `s''(x) = 60x(1−x)(1−2x)` — so the statement that makes this a test is that the
-            // measured curvature is `O(offset)`: halve the distance from the edge and it halves.
-            // A `C¹`-only switch would leave a step there and the two would come out equal.
-            let inward = if edge == a { 1.0 } else { -1.0 };
-            let curvature = |offset: f64| {
-                let r = edge + inward * offset;
-                (quintic_switch(r + h, a, b).1 - quintic_switch(r - h, a, b).1) / (2.0 * h)
-            };
-            let (coarse, fine) = (curvature(0.02), curvature(0.01));
-            assert!(
-                coarse.abs() > 1.0e-12,
-                "at {edge} the curvature is identically zero, so this measures nothing"
-            );
-            assert!(
-                fine.abs() < 0.6 * coarse.abs(),
-                "the switch's curvature does not vanish linearly at {edge}: {coarse:.3e} at 0.02 \
-                 against {fine:.3e} at 0.01, so the second derivative has a step there"
-            );
-        }
-        // And it is exactly 1 below and 0 above, not merely close.
-        assert_eq!(quintic_switch(a - 1.0, a, b).0, 1.0);
-        assert_eq!(quintic_switch(b + 1.0, a, b).0, 0.0);
-        // The analytic slope is the derivative of the value everywhere in between.
-        for r in [8.3_f64, 9.0, 9.7] {
-            let h = 1.0e-6;
-            let fd = (quintic_switch(r + h, a, b).0 - quintic_switch(r - h, a, b).0) / (2.0 * h);
-            let analytic = quintic_switch(r, a, b).1;
-            assert!(
-                (fd - analytic).abs() < 1.0e-7,
-                "at r = {r} the slope is {analytic} but the value differentiates to {fd}"
-            );
-        }
-    }
-
-    /// `taper_complement_moment` against an independent quadrature.
-    ///
-    /// It is `∫_a^∞ (1 − w(r)) r^{-n} dr`, done as Simpson over `[a, b]` plus a closed form beyond.
-    /// Checked here against a much finer trapezoid taken out to a large radius — a different rule,
-    /// a different truncation — because the closed-form tail and the numeric part meeting correctly
-    /// is exactly the kind of seam that is wrong by one term and still looks plausible.
-    #[test]
-    fn the_taper_complement_moments_match_an_independent_quadrature() {
-        let (a, b) = (24.0_f64, 30.0);
-        for n in [2_i32, 3, 4, 5] {
-            let mine = taper_complement_moment(n, a, b);
-            // A brute-force trapezoid from `a` out to where `r^{-n}` is negligible.
-            let far = b * 4000.0;
-            let steps = 4_000_000_usize;
-            let dr = (far - a) / steps as f64;
-            let f = |r: f64| (1.0 - quintic_switch(r, a, b).0) * r.powi(-n);
-            let mut acc = 0.5 * (f(a) + f(far));
-            for i in 1..steps {
-                acc += f(a + dr * i as f64);
-            }
-            let mut brute = acc * dr;
-            // The trapezoid stops at `far`; the analytic remainder beyond it.
-            brute += far.powi(1 - n) / (n - 1) as f64;
-            assert!(
-                (mine - brute).abs() < 1.0e-9 * mine.abs().max(1.0e-12),
-                "moment n = {n}: Simpson-plus-closed-form gives {mine:.12e}, an independent \
-                 quadrature gives {brute:.12e}"
-            );
-        }
-    }
-
-    /// The `n = 1` moment is the divergent one, and the caller supplies its logarithm.
-    ///
-    /// So `taper_complement_moment(1, ..)` must return **only** the finite `[a, b]` piece; if it
-    /// silently added a tail the reference length would be counted twice and the cutoff dependence
-    /// the whole tail exists to cancel would come back with the wrong sign.
-    #[test]
-    fn the_logarithmic_moment_stops_at_the_handover() {
-        let (a, b) = (24.0_f64, 30.0);
-        let mine = taper_complement_moment(1, a, b);
-        let steps = 200_000_usize;
-        let dr = (b - a) / steps as f64;
-        let f = |r: f64| (1.0 - quintic_switch(r, a, b).0) / r;
-        let mut acc = 0.5 * (f(a) + f(b));
-        for i in 1..steps {
-            acc += f(a + dr * i as f64);
-        }
-        let brute = acc * dr;
-        assert!(
-            (mine - brute).abs() < 1.0e-10,
-            "the n = 1 moment is {mine:.12e}, but the finite part alone is {brute:.12e} — it must \
-             not carry a tail of its own"
-        );
-    }
-
-    /// The Klopman–Ohno tail reduces to its continuum form when the lattice is fine enough that
-    /// the explicit sum has nothing left to correct.
-    ///
-    /// The implementation sums the dropped translations exactly out to the handover and takes only
-    /// the remainder from the continuum. That extra work is invisible unless it is compared
-    /// against the thing it replaced: for a **small** cell with a large cutoff, many shells lie
-    /// beyond `r_c` and the continuum estimate `−2πη² ln(r₀/r_c)/V + 3πη⁴/(4 V r_c²)` is close, so
-    /// the two must agree. For a coarse lattice they must **not** — that difference is what the
-    /// explicit sum was added for, and it is asserted too.
-    #[test]
-    fn the_tail_meets_its_continuum_limit_where_the_continuum_is_valid() {
-        let params = crate::params::Am1Parameters::standard().unwrap();
-        let ang = 1.0 / crate::constants::AM1_A0;
-        let make = |a_ang: f64| {
-            crate::system::Molecule::new(vec![
-                crate::system::Atom {
-                    z: 9,
-                    position: Vec3::zero(),
-                },
-                crate::system::Atom {
-                    z: 1,
-                    position: Vec3::new(0.94 * ang, 0.0, 0.0),
-                },
-            ])
-            .with_cell(Lattice::cubic(a_ang * ang).unwrap())
-        };
-        // The continuum value the pre-explicit-sum version used, written out here rather than
-        // called, so the comparison is against the formula and not against the code.
-        let continuum =
-            |molecule: &crate::system::Molecule, a: usize, b: usize, cutoff: f64| -> f64 {
-                let cell = molecule.cell.unwrap();
-                let rho = |i: usize| params.element(molecule.atoms[i].z).unwrap().rho0;
-                let eta = rho(a) + rho(b);
-                let (eta2, pi) = (eta * eta, std::f64::consts::PI);
-                AM1_EV
-                    * (-2.0 * pi * eta2 * (KLOPMAN_OHNO_REFERENCE / cutoff).ln()
-                        + 3.0 * pi * eta2 * eta2 / (4.0 * cutoff * cutoff))
-                    / cell.volume()
-            };
-
-        // Two cells, and the claim is the **trend**: the explicit sum's correction to the
-        // continuum grows as the lattice coarsens relative to the cutoff. One cell cannot say
-        // that — the continuum's leading term is the same logarithm either way, so the two agree
-        // to a few percent even where the continuum is a poor description of the lattice, and a
-        // threshold picked to "look like disagreement" would be a number with nothing behind it.
-        let dense = make(4.5); // `r_c / L` = 7: many shells lie beyond the cutoff.
-        let dense_cutoff = 60.0;
-        let dense_rel = {
-            let ko = klopman_ohno_tail_matrix(&dense, &params, dense_cutoff)
-                .unwrap()
-                .unwrap();
-            let want = continuum(&dense, 0, 1, dense_cutoff);
-            (ko.value(0, 1) - want).abs() / want.abs()
-        };
-
-        let dilute = make(24.0); // `r_c / L` = 0.66: the cutoff does not reach one repeat.
-        let dilute_cutoff = 30.0;
-        let dilute_rel = {
-            let ko = klopman_ohno_tail_matrix(&dilute, &params, dilute_cutoff)
-                .unwrap()
-                .unwrap();
-            let want = continuum(&dilute, 0, 1, dilute_cutoff);
-            (ko.value(0, 1) - want).abs() / want.abs()
-        };
-
-        assert!(
-            dense_rel < 0.02,
-            "on a dense cell the explicit sum and the continuum should agree, but they are \
-             {:.3} % apart",
-            100.0 * dense_rel
-        );
-        assert!(
-            dilute_rel > 5.0 * dense_rel,
-            "the correction should grow as the lattice coarsens, but it is {:.3} % on a dense \
-             cell against {:.3} % on a dilute one, which is not a trend",
-            100.0 * dense_rel,
-            100.0 * dilute_rel
-        );
-    }
-
-    /// The tail depends on the pair only through `η = ρ⁰_a + ρ⁰_b`, which is what lets it be
-    /// stored per element pair rather than per atom pair.
-    ///
-    /// Asserted rather than assumed, because the storage layout is built on it: two atoms of the
-    /// same element must get identical entries, and the matrix must be symmetric.
-    #[test]
-    fn the_tail_depends_on_the_pair_only_through_eta() {
-        let params = crate::params::Am1Parameters::standard().unwrap();
-        let ang = 1.0 / crate::constants::AM1_A0;
-        let molecule = crate::system::Molecule::new(vec![
-            crate::system::Atom {
-                z: 8,
-                position: Vec3::zero(),
-            },
-            crate::system::Atom {
-                z: 1,
-                position: Vec3::new(0.96 * ang, 0.0, 0.0),
-            },
-            crate::system::Atom {
-                z: 1,
-                position: Vec3::new(-0.22 * ang, 0.93 * ang, 0.0),
-            },
-        ])
-        .with_cell(Lattice::cubic(6.0 * ang).unwrap());
-        let ko = klopman_ohno_tail_matrix(&molecule, &params, 40.0)
-            .unwrap()
-            .unwrap();
-        // The two hydrogens are the same element, so every entry involving one equals the
-        // corresponding entry involving the other.
-        for other in 0..3 {
-            assert_eq!(
-                ko.value(1, other),
-                ko.value(2, other),
-                "the two hydrogens differ at ({other})"
-            );
-        }
-        for a in 0..3 {
-            for b in 0..3 {
-                assert_eq!(ko.value(a, b), ko.value(b, a), "the tail is not symmetric");
-            }
-        }
     }
 }

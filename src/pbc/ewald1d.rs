@@ -36,14 +36,15 @@
 //! The logarithm has to be regularized, and this module does it as
 //!
 //! ```text
-//! φ(r) = lim_{M→∞} [ Σ_{|n|≤M} 1/|r + nLê| − (2/L) ln M ]
+//! φ(r) = lim_{M→∞} [ Σ_{|n|≤M} 1/|r + nLê| − (2/L) ln(2ML/ρ₀) ],    ρ₀ = 1 Bohr
 //! ```
 //!
-//! which exists. Subtracting `(2/L) ln M` adds a term proportional to `(Σ_a q_a)²`, so for a
-//! **neutral** cell it cancels identically and the answer is convention-free. For a charged
-//! chain it does not cancel, and the number then means "relative to a neutralizing charge at the
-//! stated reference" — see [`AxisConvention`]. A charged chain is refused unless the caller says
-//! which reference it wants, because there is no natural one.
+//! which exists: it is the potential of the chain and of an opposite charge spread evenly over a
+//! coaxial cylinder of radius `ρ₀`, seen from outside that. What is subtracted adds a term proportional
+//! to `(Σ_a q_a)²`, so for a **neutral** cell it cancels identically and the answer is
+//! convention-free. For a charged chain it does not, and there is no natural `ρ₀`: the energy and the
+//! stress of one mean something only next to those of the same chain. At least they do not depend on
+//! how many cells of it are counted as one; through 0.2.3 `ρ₀` was twice the length of the cell.
 
 use crate::dual::Scalar;
 use crate::error::{Am1Error, Result};
@@ -53,57 +54,61 @@ use crate::math::Vec3;
 /// Euler–Mascheroni constant, from the `γ − H_N` regularization constant.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
-/// How a **charged** chain's compensating background is referenced.
-///
-/// The potential of a charged line is `−2λ ln ρ`: it diverges logarithmically with distance and
-/// has no finite value without a reference radius. This is the one-dimensional counterpart of
-/// [`crate::pbc::ewald2d::SheetConvention`], and like it, it is never inferred.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum AxisConvention {
-    /// Refuse. The default: a charged chain returns an error naming this enum.
-    #[default]
-    Undefined,
-    /// A neutralizing line charge, with the potential referenced to the cylindrical radius
-    /// `radius` (Bohr). The reported energy is then "per cell, relative to that reference".
-    BackgroundRadius { radius: f64 },
-}
-
 /// A one-dimensional lattice sum for one chain.
 #[derive(Clone, Debug)]
 pub struct Ewald1D {
     /// Chain repeat vector (Bohr).
     axis: Vec3,
-    /// Unit vector along the chain. Kept for callers that need the chain direction; the
-    /// potential itself derives it from the (possibly strained) repeat vector.
-    #[allow(dead_code)]
+    /// Unit vector along the chain. The potential's own direction comes from the
+    /// (possibly strained) repeat vector.
     unit: Vec3,
     /// Repeat length `L` (Bohr).
     pub period: f64,
     /// Number of images summed explicitly on each side.
     pub n_real: i32,
-    /// `γ − H_N`, the numerator of the regularization constant. Stored bare rather than divided
+    /// Tail constants for `n_real` images and for successively wider sums, narrowest first.
+    ///
+    /// The tail is an expansion in `|r| / (N L)`, so two atoms far apart *across* the chain need
+    /// more explicit images than two on its axis.
+    levels: Vec<ChainTail>,
+}
+
+/// What the images beyond `n` contribute, up to powers of the separation.
+#[derive(Clone, Copy, Debug)]
+struct ChainTail {
+    n: i32,
+    /// `γ − H_n`, the numerator of the regularization constant. Stored bare rather than divided
     /// by `L`, because `L` strains and this does not.
     gamma_minus_harmonic: f64,
-    /// `ζ(3, N+1)`, `ζ(5, N+1)`, `ζ(7, N+1)` — the tail sums, likewise independent of `L`.
+    /// `ζ(3, n+1)`, `ζ(5, n+1)`, `ζ(7, n+1)`, likewise independent of `L`.
     zeta3: f64,
     zeta5: f64,
     zeta7: f64,
 }
 
+impl ChainTail {
+    fn new(n: i32) -> Self {
+        let harmonic: f64 = (1..=n).map(|k| 1.0 / k as f64).sum();
+        Self {
+            n,
+            gamma_minus_harmonic: EULER_GAMMA - harmonic,
+            zeta3: hurwitz_zeta(3, n + 1),
+            zeta5: hurwitz_zeta(5, n + 1),
+            zeta7: hurwitz_zeta(7, n + 1),
+        }
+    }
+}
+
 /// `ζ(s, a) = Σ_{n ≥ a} n^{−s}` for integer `a ≥ 1` and `s ≥ 3`.
 ///
-/// Direct summation with an Euler–Maclaurin tail. Evaluated once per lattice, so the cost of
-/// being generous with the term count is irrelevant next to being sure it is converged.
+/// Forty terms summed directly, then Euler–Maclaurin through the third derivative, whose first
+/// neglected term is below 10⁻¹⁶ relative.
 fn hurwitz_zeta(s: i32, a: i32) -> f64 {
-    let mut total = 0.0;
-    let cut = a + 200_000;
-    for n in a..cut {
-        total += (n as f64).powi(-s);
-    }
-    // ∫_cut^∞ x^{−s} dx + ½ cut^{−s}, the leading Euler–Maclaurin terms.
-    let x = cut as f64;
-    total += x.powi(-(s - 1)) / (s - 1) as f64 + 0.5 * x.powi(-s);
-    total
+    let cut = a + 40;
+    let direct: f64 = (a..cut).rev().map(|n| (n as f64).powi(-s)).sum();
+    let (x, sf) = (cut as f64, s as f64);
+    direct + x.powi(1 - s) / (sf - 1.0) + 0.5 * x.powi(-s) + sf / 12.0 * x.powi(-s - 1)
+        - sf * (sf + 1.0) * (sf + 2.0) / 720.0 * x.powi(-s - 3)
 }
 
 impl Ewald1D {
@@ -136,18 +141,12 @@ impl Ewald1D {
         }
         let unit = axis / period;
 
-        // (2/L)(γ − H_N): what is left after subtracting (2/L) ln M as M → ∞.
-        let harmonic: f64 = (1..=n_real).map(|n| 1.0 / n as f64).sum();
-
         Ok(Self {
             axis,
             unit,
             period,
             n_real,
-            gamma_minus_harmonic: EULER_GAMMA - harmonic,
-            zeta3: hurwitz_zeta(3, n_real + 1),
-            zeta5: hurwitz_zeta(5, n_real + 1),
-            zeta7: hurwitz_zeta(7, n_real + 1),
+            levels: (0..6).map(|k| ChainTail::new(n_real << (2 * k))).collect(),
         })
     }
 
@@ -192,8 +191,25 @@ impl Ewald1D {
         let inv_l = period.recip();
         let unit = [ad[0] * inv_l, ad[1] * inv_l, ad[2] * inv_l];
 
+        // The chain repeats along itself: work with the image nearest the origin.
+        let along =
+            (r[0].val() * self.unit.x + r[1].val() * self.unit.y + r[2].val() * self.unit.z)
+                / self.period;
+        let home = along.round();
+        let rd = [
+            rd[0] - ad[0] * home,
+            rd[1] - ad[1] * home,
+            rd[2] - ad[2] * home,
+        ];
+        let distance = (rd[0].val().powi(2) + rd[1].val().powi(2) + rd[2].val().powi(2)).sqrt();
+        let tail = self
+            .levels
+            .iter()
+            .find(|t| t.n as f64 * self.period >= CHAIN_TAIL_MARGIN * distance)
+            .unwrap_or(&self.levels[self.levels.len() - 1]);
+
         let mut total = S::cst(0.0);
-        for n in -self.n_real..=self.n_real {
+        for n in -tail.n..=tail.n {
             let f = n as f64;
             let d = [rd[0] + ad[0] * f, rd[1] + ad[1] * f, rd[2] + ad[2] * f];
             let dist2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -220,10 +236,10 @@ impl Ewald1D {
         let inv_l5 = inv_l3 * inv_l * inv_l;
         let inv_l7 = inv_l5 * inv_l * inv_l;
         total
-            + c2 * inv_l3 * (2.0 * self.zeta3)
-            + c4 * inv_l5 * (2.0 * self.zeta5)
-            + c6 * inv_l7 * (2.0 * self.zeta7)
-            + inv_l * (2.0 * self.gamma_minus_harmonic)
+            + c2 * inv_l3 * (2.0 * tail.zeta3)
+            + c4 * inv_l5 * (2.0 * tail.zeta5)
+            + c6 * inv_l7 * (2.0 * tail.zeta7)
+            + inv_l * (S::cst(tail.gamma_minus_harmonic) - (period * 2.0).ln()) * 2.0
     }
 
     /// `∂φ/∂ε_αβ` at `ε = 0`, by seeding the strain instead of the position. See
@@ -310,9 +326,9 @@ impl Ewald1D {
     ///
     /// Truncating the oscillating sum is only `O(1/N)`. Dirichlet's test converges it because the
     /// partial sums of `z^n` are bounded — by `|w| = 1/|1−z| = 1/(2|sin(θ/2)|)` — but that same
-    /// bound multiplies the first neglected term and blows up as `q → 0`. [`abel_tail`] transforms
+    /// bound multiplies the first neglected term and blows up as `q → 0`. `abel_tail` transforms
     /// it into a sum over *differences* of the kernel, which is an asymptotic series in `1/N` with
-    /// conditioning `|w|`, truncated at its smallest term. [`CHAIN_TAIL_CONDITIONING`] widens the
+    /// conditioning `|w|`, truncated at its smallest term. `CHAIN_TAIL_CONDITIONING` widens the
     /// direct sum where that would otherwise be ill-conditioned.
     pub fn phased_pair_potential(
         &self,
@@ -344,11 +360,15 @@ impl Ewald1D {
             return out;
         }
 
+        let home = (r.dot(self.unit) / self.period).round();
+        let r = r - self.axis * home;
+
         let theta = q_cart.dot(self.axis); // radians per cell
                                            // Widen the direct sum where the Abel tail would be ill-conditioned.
         let w_magnitude = 0.5 / (0.5 * theta).sin().abs();
         let images = (self.n_real as usize)
             .max((CHAIN_TAIL_CONDITIONING * w_magnitude).ceil() as usize)
+            .max((CHAIN_TAIL_MARGIN * r.norm() / self.period).ceil() as usize)
             .min(CHAIN_IMAGES_CEILING);
 
         // `n = 0`, phase one at every `q`.
@@ -379,9 +399,14 @@ impl Ewald1D {
                 }
             }
         }
+        out.times_phase(-theta * home);
         out
     }
 }
+
+/// Explicit images reach at least this many times the separation, which puts the first omitted
+/// tail term, `(|r|/NL)⁸`, below 10⁻¹².
+const CHAIN_TAIL_MARGIN: f64 = 30.0;
 
 /// `N/|w|` at least this large: at 40 the truncation floor is `~e^{−40} ≈ 4·10⁻¹⁸` relative, below
 /// everything else in this crate. Each extra image is a dozen flops, so this is cheap except

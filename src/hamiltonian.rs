@@ -33,7 +33,7 @@ pub struct CoreBuildOptions {
     pub use_ewald: bool,
     /// The Klopman–Ohno `R⁻³` tail beyond the pair list, carrying the real-space cutoff it begins
     /// at; `None` leaves that channel truncated. See
-    /// `crate::pbc::ewald::klopman_ohno_tail_matrix`.
+    /// `src/pbc/tail.rs`.
     ///
     /// The cutoff rather than a `bool` because the tail *is* a function of where the sum stopped,
     /// and `CoreBuildOptions` does not otherwise carry a cutoff — a `bool` here would have meant
@@ -111,6 +111,8 @@ pub struct CoreHamiltonian {
     /// The Fock shift is `−V_a` on atom `a`'s diagonal, and the energy expression carries a
     /// matching `+½ Σ_a Z_a V_a`; see [`crate::fock::long_range_potential`] for the derivation.
     pub long_range: Option<Matrix>,
+    /// The hybrid-dipole part of the same lattice sum; see [`crate::pbc::surface`].
+    pub(crate) surface: Option<crate::pbc::surface::SurfaceTerm>,
     /// Far-field monopole treatment of pairs the neighbour list dropped, when
     /// [`crate::scf::Am1Options::multipole_cutoff`] is set. Applied through the same net-charge
     /// potential as `long_range`; see [`crate::farfield`].
@@ -127,6 +129,9 @@ impl CoreHamiltonian {
         }
     }
 }
+
+/// Where the exchange taper starts, as a fraction of the cutoff.
+pub(crate) const EXCHANGE_TAPER_START: f64 = 0.8;
 
 /// Fraction of the exchange kept at separation `r` for a cutoff `r_off`.
 ///
@@ -156,7 +161,7 @@ pub fn exchange_taper(r: f64, r_off: f64) -> f64 {
 /// not the gradient of the energy being reported, and molecular dynamics stops conserving.
 #[inline]
 pub fn exchange_taper_scalar<S: crate::dual::Scalar>(r: S, r_off: f64) -> S {
-    let r_on = 0.8 * r_off;
+    let r_on = EXCHANGE_TAPER_START * r_off;
     if r.val() <= r_on {
         return S::cst(1.0);
     }
@@ -252,19 +257,16 @@ pub fn build_core_with_neighbors(
     } // Long-range monopole correction, in whichever dimensionality the cell has — 3D Ewald, 2D
       // Parry, or the regularized chain sum. A molecule has no lattice sum to correct and gets
       // `None`; see [`crate::pbc::ewald::LongRangeKernel`].
-    let long_range = match (use_ewald, molecule.cell) {
-        (true, Some(cell)) => match crate::pbc::ewald::LongRangeKernel::for_lattice(&cell)? {
-            Some(kernel) => {
-                let mut m =
-                    crate::pbc::ewald::LongRangeMonopole::new(molecule, neighbors, &kernel)?;
-                if let Some(cutoff) = klopman_ohno_tail {
-                    m = m.with_klopman_ohno_tail(molecule, params, cutoff)?;
-                }
-                Some(m.delta)
-            }
-            None => None,
-        },
-        _ => None,
+    let (long_range, surface) = match crate::pbc::ewald::LongRangeMonopole::for_model(
+        molecule,
+        params,
+        basis,
+        neighbors,
+        use_ewald,
+        klopman_ohno_tail,
+    )? {
+        Some(m) => (Some(m.delta), m.surface),
+        None => (None, None),
     };
 
     // No shift is applied to `H_core` here. The correction enters once, through the net-charge
@@ -361,6 +363,7 @@ pub fn build_core_with_neighbors(
         h_core: h,
         pairs,
         long_range,
+        surface,
         far_field,
     })
 }

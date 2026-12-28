@@ -89,6 +89,10 @@ def test_field_reaches_every_molecular_entry_point(name, key):
     call = getattr(native, name)
     bare = np.asarray(call(WATER_Z, WATER_XYZ)[key], dtype=float)
     withf = np.asarray(call(WATER_Z, WATER_XYZ, electric_field=field)[key], dtype=float)
+    if name == "frequencies":
+        # A field takes two rotations away from the rigid-body motions: they are librations now.
+        assert (len(bare), len(withf)) == (3, 5)
+        return
     assert bare.shape == withf.shape
     # An absolute comparison with `rtol=0`. `np.allclose`'s default relative tolerance is 1e-5,
     # which on a −12.8 Hartree energy is 1.3e-4 — larger than the 3e-6 shift this field produces,
@@ -264,7 +268,10 @@ CRYSTAL_PBC = [True, True, True]
 
 
 def test_born_charges_satisfy_the_acoustic_sum_rule():
-    r = native.born_charges(WATER_Z, WATER_XYZ, CRYSTAL_CELL, CRYSTAL_PBC, kpts=(2, 2, 2))
+    r = native.born_charges(
+        # The rule holds as well as the response is converged.
+        WATER_Z, WATER_XYZ, CRYSTAL_CELL, CRYSTAL_PBC, kpts=(2, 2, 2), cphf_tol=1e-10
+    )
     z = np.asarray(r["born_charges"])
     assert z.shape == (3, 3, 3)
     assert np.abs(z.sum(axis=0)).max() < 1e-8
@@ -442,6 +449,8 @@ _ASE_EQUIVALENT = {
     "dielectric_function": "get_dielectric_function",
     "polarization": "get_polarization",
     "finite_field": "get_finite_field",
+    # Works on two results of `native.polarization`; nothing in it depends on a unit convention.
+    "polarization_difference": None,
     # ASE reaches the periodic single point through `calculate` on an `atoms` with `pbc` set,
     # so there is no separate method.
     "pbc_point": "calculate",
@@ -536,7 +545,7 @@ def test_ase_periodic_field_is_refused_along_a_periodic_direction():
     """
     atoms = Atoms("OH2", positions=WATER_XYZ, cell=np.eye(3) * 20.0, pbc=True)
     atoms.calc = AM1(field=[0.0, 0.0, 0.5])
-    with pytest.raises(Exception, match="along a periodic direction"):
+    with pytest.raises(Exception, match="periodic direction"):
         atoms.get_potential_energy()
 
 
@@ -647,7 +656,7 @@ def test_divide_conquer_rejects_a_half_specified_cell():
         native.divide_conquer(WATER_Z, WATER_XYZ, cell=np.eye(3) * 9.0)
 
 
-def test_the_lazy_cache_is_keyed_on_the_arguments():
+def test_the_lazy_cache_is_keyed_on_the_arguments(monkeypatch):
     """Caching `get_phonons` under one key would answer the second question with the first.
 
     These methods take arguments that change the calculation — a supercell, a q list, a solver
@@ -664,16 +673,19 @@ def test_the_lazy_cache_is_keyed_on_the_arguments():
     assert one["supercell"] == [1, 1, 1]
     assert two["supercell"] == [2, 1, 1], "the second call returned the first call's answer"
 
-    # And the cache is a cache: asking again gives the identical object, not a re-solve.
-    assert atoms.calc.get_phonons(supercell=(1, 1, 1), atoms=atoms) is one
+    # And the cache is a cache: asking again is an answer, not a re-solve.
+    monkeypatch.setattr(native, "phonons", None)
+    assert atoms.calc.get_phonons(supercell=(1, 1, 1), atoms=atoms) == one
 
 
 def test_constants_carry_the_infrared_chain():
     """A caller converting an APT to km/mol must not have to hardcode 42.2561 itself."""
     c = native.constants()
     assert c["ir_intensity_km_per_mol"] == pytest.approx(42.2561, rel=1e-6)
-    # Built from *this crate's* Bohr, not CODATA's, so it must not equal the CODATA value.
-    assert c["e_to_debye_per_angstrom"] > 0.0
+    # 1 e = 4.80320 D/A, from the crate's own dipole unit and Bohr.
+    assert c["e_to_debye_per_angstrom"] == pytest.approx(
+        c["au_dipole_to_debye"] / c["bohr_to_angstrom"], rel=1e-12
+    )
 
 
 def test_ase_periodic_response_matches_native():

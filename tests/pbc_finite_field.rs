@@ -30,7 +30,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{dielectric_tensor, run_finite_field, FiniteFieldOptions, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Two hydrogens per cubic cell: **s orbitals only**, so the dipole operator has no on-site
 /// `s`-`p` moment and the Berry phase and the CPHF are computing the same object.

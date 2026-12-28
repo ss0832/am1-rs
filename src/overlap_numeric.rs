@@ -218,7 +218,7 @@ mod tests {
         for &rr in &[1.0_f64, 2.0, 3.5] {
             let (s111, _, _, _, _) = slater_locals_numeric(1, 1.0, 1.0, 1, 1.0, 1.0, rr);
             let exact = (-rr).exp() * (1.0 + rr + rr * rr / 3.0);
-            assert!((s111 - exact).abs() < 1e-7, "R={rr}: {s111} vs {exact}");
+            assert!((s111 - exact).abs() < 1e-13, "R={rr}: {s111} vs {exact}");
         }
     }
 
@@ -232,7 +232,7 @@ mod tests {
             let p = z * rr;
             let exact =
                 (-p).exp() * (1.0 + p + 4.0 / 9.0 * p * p + p * p * p / 9.0 + p * p * p * p / 45.0);
-            assert!((s111 - exact).abs() < 5e-4, "R={rr}: {s111} vs {exact}");
+            assert!((s111 - exact).abs() < 1e-13, "R={rr}: {s111} vs {exact}");
         }
     }
 }

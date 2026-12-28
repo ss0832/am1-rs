@@ -19,10 +19,12 @@ use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
 use am1_rs::pbc::kpoints::KPoint;
 use am1_rs::pbc::phonon::ForceConstants;
-use am1_rs::pbc::{dynamical_matrix_dfpt, frequencies_dfpt, KMesh, PbcOptions};
+use am1_rs::pbc::{
+    dynamical_matrix_dfpt, force_constants_at_q, frequencies_dfpt, KMesh, PbcOptions,
+};
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A hydrogen chain: two atoms per cell, a clean gap, and cheap enough to run a 3-fold supercell.
 fn h2_chain(bond_ang: f64, spacing_ang: f64) -> Molecule {
@@ -544,7 +546,7 @@ fn the_long_range_term_applies_on_a_chain_and_changes_the_answer() {
 
 // ---------------------------------------------------------------- 3D: the long-range term
 
-const ANG3: f64 = 1.0 / 0.529167;
+const ANG3: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// One water molecule per cubic cell — polar, fully periodic, so the long-range monopole
 /// correction is both defined and non-negligible.
@@ -711,12 +713,12 @@ fn the_long_range_term_reduces_the_truncation_dependence_of_d_of_q() {
     };
 
     let (drift_with, scale) = spread(
-        &run(18.0, LongRange::Require),
-        &run(28.0, LongRange::Require),
+        &run(30.0, LongRange::Require),
+        &run(42.0, LongRange::Require),
     );
-    let (drift_off, _) = spread(&run(18.0, LongRange::Off), &run(28.0, LongRange::Off));
+    let (drift_off, _) = spread(&run(30.0, LongRange::Off), &run(42.0, LongRange::Off));
 
-    eprintln!("    cutoff 18 -> 28 Bohr, matrix scale {scale:.3e} eV/Bohr^2");
+    eprintln!("    cutoff 30 -> 42 Bohr, matrix scale {scale:.3e} eV/Bohr^2");
     eprintln!("      q = 0.25  : correction on {drift_with:.3e}, off {drift_off:.3e}");
 
     assert!(
@@ -1006,4 +1008,31 @@ fn keeping_the_response_does_not_change_the_force_constants() {
         worst_trace < 1.0e-8,
         "the response changes the electron count by {worst_trace:.3e}"
     );
+}
+
+/// Next to a reciprocal lattice vector the response is all rounding and the solver gave up. It is taken
+/// a little farther out, where the matrix is the same.
+#[test]
+fn a_q_that_is_almost_a_lattice_vector_converges() {
+    let params = Am1Parameters::standard().unwrap();
+    let water = water_crystal(4.5);
+    let options = crystal_options([1; 3]);
+    let at = |x: f64| {
+        let q = KPoint {
+            fractional: [x, 0.0, 0.0],
+            weight: 1.0,
+        };
+        force_constants_at_q(&water, &params, &options, q).unwrap()
+    };
+    let far = at(2.0e-5);
+    for x in [1.0e-8, 5.0e-7, 1.0e-6, 4.0e-6, 1.0 - 1.0e-6] {
+        let near = at(x);
+        let away = |a: &am1_rs::linalg::Matrix, b: &am1_rs::linalg::Matrix, sign: f64| {
+            let of = a.as_slice().iter().zip(b.as_slice());
+            of.fold(0.0_f64, |m, (a, b)| m.max((a - sign * b).abs()))
+        };
+        let sign = if x > 0.5 { -1.0 } else { 1.0 };
+        let d = away(&near.re, &far.re, 1.0).max(away(&near.im, &far.im, sign));
+        assert!(d < 1.0e-3, "{x}: {d}");
+    }
 }

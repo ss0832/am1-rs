@@ -65,6 +65,18 @@ pub enum KMesh {
     MonkhorstPackShifted([usize; 3]),
 }
 
+/// More points than this are a slip of the hand.
+pub(crate) const MOST_POINTS: usize = 1_000_000;
+
+/// How far from 1 the weights of a list of points may add up.
+pub(crate) const WEIGHT_TOL: f64 = 1.0e-9;
+
+/// The product, unless it is larger than `most`.
+pub(crate) fn count(n: [usize; 3], most: usize) -> Option<usize> {
+    let product = n[0].checked_mul(n[1])?.checked_mul(n[2])?;
+    (product <= most).then_some(product)
+}
+
 impl KMesh {
     /// Expand into explicit k-points for `lattice`.
     ///
@@ -92,7 +104,9 @@ impl KMesh {
             if lattice.periodic[1] { size[1] } else { 1 },
             if lattice.periodic[2] { size[2] } else { 1 },
         ];
-        let total = m[0] * m[1] * m[2];
+        let total = count(m, MOST_POINTS).ok_or_else(|| {
+            Am1Error::InvalidInput(format!("a mesh of {m:?} k points is too many"))
+        })?;
         let weight = 1.0 / total as f64;
 
         let mut points = Vec::with_capacity(total);
@@ -131,7 +145,7 @@ impl KMesh {
 }
 
 /// Fractional coordinate of grid index `r` out of `n`, folded into `(-1/2, 1/2]`.
-fn mp_coordinate(r: usize, n: usize, shifted: bool) -> f64 {
+pub(crate) fn mp_coordinate(r: usize, n: usize, shifted: bool) -> f64 {
     if n <= 1 {
         return 0.0;
     }

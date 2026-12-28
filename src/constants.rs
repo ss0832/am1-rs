@@ -2,17 +2,20 @@
 
 //! Physical constants and unit conversions.
 //!
-//! Units policy: the semiempirical block is computed in **eV with distances in Bohr**.
-//! To reproduce published MOPAC/AM1 numbers exactly we adopt MOPAC7's model constants
-//! (`ev = 27.21`, `a0 = 0.529167 Å`, `1 eV = 23.061 kcal/mol`) rather than CODATA — the
-//! AM1 parameters and the ρ additive terms were fit against these. The native API then
-//! reports energies in Hartree (= eV / `AM1_EV`) and coordinates in Bohr; the ASE layer
-//! reports eV / Å (AM1 energies are natively in eV, so that boundary is exact).
+//! Units policy: the semiempirical block is computed in **eV with distances in Bohr**. The
+//! reference implementation is MOPAC, so the constants are the ones MOPAC 23 uses by default:
+//! CODATA 2018, and the thermochemical calorie of exactly 4.184 J (`conref_C.F90`). Releases of
+//! this crate through 0.2.3 used MOPAC7's older set (`27.21`, `0.529167`, `23.061`), which MOPAC
+//! still offers as the keyword `OLDFPC`; heats of formation differ between the two by up to about
+//! 0.07 kcal/mol for a molecule the size of benzene.
+//!
+//! The native API reports energies in Hartree (= eV / `AM1_EV`) and coordinates in Bohr; the ASE
+//! layer reports eV / Å (AM1 energies are natively in eV, so that boundary is exact).
 
-/// MOPAC7 eV per Hartree (the value AM1 was parametrized against).
-pub const AM1_EV: f64 = 27.21;
-/// MOPAC7 Bohr radius in Ångström.
-pub const AM1_A0: f64 = 0.529167;
+/// eV per Hartree.
+pub const AM1_EV: f64 = 27.211_386_245_988;
+/// Bohr radius in Ångström.
+pub const AM1_A0: f64 = 0.529_177_210_903;
 
 pub const HARTREE_TO_EV: f64 = AM1_EV;
 pub const EV_TO_HARTREE: f64 = 1.0 / AM1_EV;
@@ -20,8 +23,8 @@ pub const EV_TO_HARTREE: f64 = 1.0 / AM1_EV;
 pub const ANGSTROM_TO_BOHR: f64 = 1.0 / AM1_A0;
 pub const BOHR_TO_ANGSTROM: f64 = AM1_A0;
 
-/// 1 eV in kcal/mol (MOPAC7 value); heats of formation are reported in kcal/mol.
-pub const EV_TO_KCAL: f64 = 23.061;
+/// 1 eV in kcal/mol; heats of formation are reported in kcal/mol.
+pub const EV_TO_KCAL: f64 = 23.060_547_830_619_03;
 pub const KCAL_TO_EV: f64 = 1.0 / EV_TO_KCAL;
 
 /// Force conversion for the ASE boundary: Hartree/Bohr → eV/Å. (AM1 forces are natively

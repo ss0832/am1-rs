@@ -227,6 +227,15 @@ impl Mul for Dual {
         }
     }
 }
+/// `c·x^(…)`, where a vanishing `c` wins over a power that is infinite at `x = 0`.
+pub(crate) fn power_term(c: f64, power: impl FnOnce() -> f64) -> f64 {
+    if c == 0.0 {
+        0.0
+    } else {
+        c * power()
+    }
+}
+
 impl Div for Dual {
     type Output = Self;
     #[inline]
@@ -318,23 +327,11 @@ impl Scalar for Dual {
     }
     #[inline]
     fn powi(self, n: i32) -> Self {
-        let p = self.v.powi(n);
-        let dfac = if self.v != 0.0 {
-            n as f64 * self.v.powi(n - 1)
-        } else {
-            0.0
-        };
-        self.map(p, dfac)
+        self.map(self.v.powi(n), power_term(n as f64, || self.v.powi(n - 1)))
     }
     #[inline]
     fn powf(self, x: f64) -> Self {
-        let p = self.v.powf(x);
-        let dfac = if self.v > 0.0 {
-            x * self.v.powf(x - 1.0)
-        } else {
-            0.0
-        };
-        self.map(p, dfac)
+        self.map(self.v.powf(x), power_term(x, || self.v.powf(x - 1.0)))
     }
     #[inline]
     fn abs(self) -> Self {
@@ -374,6 +371,27 @@ impl Scalar for Dual {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The derivatives of a power are those of the polynomial, at zero and below it too.
+    #[test]
+    fn powers_at_zero_and_below() {
+        use crate::dual2::Dual2;
+        for x in [-1.5, 0.0, 2.0] {
+            for n in 0..5 {
+                let c = n as f64;
+                let (d1, d2) = match n {
+                    0 => (0.0, 0.0),
+                    1 => (1.0, 0.0),
+                    _ => (c * x.powi(n - 1), c * (c - 1.0) * x.powi(n - 2)),
+                };
+                assert_eq!(Dual::var(x, 0).powi(n).d[0], d1, "{x}^{n}");
+                assert_eq!(Dual::var(x, 0).powf(c).d[0], d1, "{x}^{n}");
+                for y in [Dual2::var(x, 0).powi(n), Dual2::var(x, 0).powf(c)] {
+                    assert_eq!((y.g[0], y.h[0][0]), (d1, d2), "{x}^{n}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn erfcx_stays_finite_where_its_two_factors_do_not() {

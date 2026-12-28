@@ -18,7 +18,7 @@ use am1_rs::farfield::FarField;
 use am1_rs::math::Vec3;
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A cubic lattice of water molecules, `n × n × n` cells at 4 Å spacing.
 ///

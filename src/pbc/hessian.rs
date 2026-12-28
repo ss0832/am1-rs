@@ -98,6 +98,8 @@ pub fn pbc_hessian(
     params: &Am1Parameters,
     options: &PbcOptions,
 ) -> Result<Matrix> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let response = solve_phonon_response(molecule, params, options)?;
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
@@ -175,6 +177,8 @@ pub fn pbc_hessian_skeleton(
     params: &Am1Parameters,
     options: &PbcOptions,
 ) -> Result<Matrix> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let scf = run_pbc_scf(molecule, params, options)?;
     let basis = Basis::build(molecule, params)?;
     let neighbors = NeighborList::build(molecule, options.realspace_cutoff);
@@ -221,7 +225,6 @@ pub struct PhononResponse {
     pub scf: crate::pbc::scf::PbcResult,
     basis: Basis,
     neighbors: NeighborList,
-    translations: Vec<crate::lattice::ImageOffset>,
     /// One channel restricted, two (α then β) unrestricted.
     channels: Vec<ChannelResponse>,
     /// The ground-state density of each channel — what the exchange contracts against. Kept
@@ -232,6 +235,9 @@ pub struct PhononResponse {
     /// that turns `U` back into a density or an energy needs it, so it is carried rather than
     /// re-derived from `channels.len()` at each of them.
     fill: f64,
+    /// `r_vo`, the position operator between virtual and occupied Bloch states:
+    /// `[channel][k][axis]`. See [`position_ov`].
+    position: Vec<Vec<[COv; 3]>>,
 }
 
 /// One spin channel's orbitals, bare perturbation and CPHF solution.
@@ -261,29 +267,23 @@ impl PhononResponse {
             .collect()
     }
 
-    /// `ΔP_tot(0,T)` for **one** perturbation, summed over the spin channels.
+    /// `∂p_α/∂λ_x` for perturbation `x`: what the electrons add to the dipole of the cell, as
+    /// `−2f Σ_k w_k Re(r_vo* · U_vo)`.
     ///
-    /// One at a time because every consumer wants one at a time: the Born charges read each
-    /// perturbation's origin block and move on, and the polarizability reads three of them. The
-    /// version that returned a `Vec` held `ndof · n_T · nao²` doubles so that its callers could
-    /// index it — see [`response_density_one`].
-    fn response_density_total(&self, nao: usize, x: usize) -> RealSpaceBlocks {
-        let mut out: Option<RealSpaceBlocks> = None;
-        for channel in &self.channels {
-            let part = response_density_one(
-                &channel.u,
-                &channel.orbitals,
-                &self.translations,
-                nao,
-                self.fill,
-                x,
-            );
-            match &mut out {
-                None => out = Some(part),
-                Some(acc) => acc.add_assign(&part),
+    /// This is the derivative of the Berry-phase polarization, so it has no branch and no origin:
+    /// `r_vo` is a matrix element between *different* bands and is perfectly periodic.
+    fn dipole_response(&self, x: usize) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for (channel, position) in self.channels.iter().zip(&self.position) {
+            for ((orb, u), r) in channel.orbitals.iter().zip(&channel.u).zip(position) {
+                for (o, r) in out.iter_mut().zip(r) {
+                    let re: f64 = r.re.iter().zip(&u[x].re).map(|(a, b)| a * b).sum();
+                    let im: f64 = r.im.iter().zip(&u[x].im).map(|(a, b)| a * b).sum();
+                    *o -= 2.0 * self.fill * orb.k.weight * (re + im);
+                }
             }
         }
-        out.unwrap_or_else(|| RealSpaceBlocks::zeros(&self.translations, nao))
+        out
     }
 }
 
@@ -309,6 +309,8 @@ struct ChannelGround {
     orbitals: Vec<Vec<KOrbitals>>,
     /// Electrons one orbital holds: `2` restricted, `1` per unrestricted channel.
     fill: f64,
+    /// `r_vo` per channel, k point and axis; see [`position_ov`].
+    position: Vec<Vec<[COv; 3]>>,
 }
 
 impl ChannelGround {
@@ -358,10 +360,10 @@ impl ChannelGround {
             scf: self.scf,
             basis: self.basis,
             neighbors: self.neighbors,
-            translations: self.translations,
             channels,
             channel_densities: self.densities,
             fill: self.fill,
+            position: self.position,
         })
     }
 }
@@ -397,7 +399,7 @@ fn solve_channel_ground(
         options.electric_field,
     )?;
 
-    let delta = long_range_delta(molecule, params, &neighbors, options)?;
+    let delta = long_range_correction(molecule, params, &basis, &neighbors, options)?;
     let total = &scf.density;
     let total_origin = total.origin()?;
 
@@ -429,7 +431,9 @@ fn solve_channel_ground(
     // Rebuild the converged Fock so the orbitals can be recovered. `PbcResult` keeps only the
     // real-space density — one extra diagonalization per k point is cheaper than carrying the
     // whole mesh's coefficients through the SCF for the rare caller that wants them.
+    let dipole = crate::dipole::dipole_operator(molecule, &basis, params)?;
     let mut orbitals = Vec::with_capacity(densities.len());
+    let mut position = Vec::with_capacity(densities.len());
     for (channel, occupancy) in densities.iter().zip(&occupancies) {
         let fock = crate::pbc::scf::build_realspace_fock(
             &core,
@@ -442,9 +446,9 @@ fn solve_channel_ground(
             params,
             delta.as_ref(),
         )?;
-        orbitals.push(solve_orbitals(
-            &fock, &k_points, &basis, *occupancy, options,
-        )?);
+        let solved = solve_orbitals(&fock, &k_points, &basis, *occupancy, options)?;
+        position.push(position_ov(&fock, &cell, &dipole, &solved));
+        orbitals.push(solved);
     }
 
     Ok(ChannelGround {
@@ -457,7 +461,70 @@ fn solve_channel_ground(
         densities,
         orbitals,
         fill,
+        position,
     })
+}
+
+/// The position operator between virtual and occupied Bloch states, for each axis at every k.
+///
+/// ```text
+/// r_vo(k) = ⟨v| τ + dd |o⟩ + i ⟨v| ∂F(k)/∂k |o⟩ / (ε_o − ε_v)
+/// ```
+///
+/// The first term is the dipole operator inside the reference cell, and it is all that a molecule
+/// has. The second is the part that crosses the cell boundary, `i⟨u_v|∂_k u_o⟩`. Through 0.2.3 it
+/// was missing, and charge that flowed over the boundary was booked as a jump back across the
+/// whole cell: an HF chain's polarizability came out 3.05, 16.5 or 56.2 Bohr³ depending on which
+/// image of the hydrogen was listed. It is 4.44, which is what an oligomer adds per unit.
+///
+/// `F` is the converged Fock matrix with its exchange blocks, whose hopping carries charge like
+/// any other. Along a non-periodic direction `∂F/∂k` vanishes and this is the molecular operator.
+fn position_ov(
+    fock: &RealSpaceBlocks,
+    cell: &crate::lattice::Lattice,
+    dipole: &[Matrix; 3],
+    orbitals: &[KOrbitals],
+) -> Vec<[COv; 3]> {
+    let nao = dipole[0].rows;
+    orbitals
+        .iter()
+        .map(|orb| {
+            std::array::from_fn(|axis| {
+                // `τ + dd`, and `W = Σ_T T e^{ik·T} F(0,T) = −i ∂F/∂k`.
+                let mut m = CMatrix::zeros(nao);
+                let mut w = CMatrix::zeros(nao);
+                for mu in 0..nao {
+                    for nu in 0..nao {
+                        m.add(mu, nu, dipole[axis][(mu, nu)], 0.0);
+                    }
+                }
+                for (t, block) in fock.translations.iter().zip(&fock.blocks) {
+                    let x = cell.translation(*t).get(axis);
+                    if x == 0.0 {
+                        continue;
+                    }
+                    let (c, s) = orb.k.phase(*t);
+                    for mu in 0..nao {
+                        for nu in 0..nao {
+                            let f = x * block[(mu, nu)];
+                            w.add(mu, nu, f * c, f * s);
+                        }
+                    }
+                }
+                let mut r = project_ov(&m, orb);
+                // `i·(iW)/(ε_o − ε_v) = W/(ε_v − ε_o)`, and `divide_by_denominator` is
+                // `−G/(ε_v − ε_o)`.
+                let inter = divide_by_denominator(&project_ov(&w, orb), orb);
+                for (r, w) in r.re.iter_mut().zip(&inter.re) {
+                    *r -= w;
+                }
+                for (r, w) in r.im.iter_mut().zip(&inter.im) {
+                    *r -= w;
+                }
+                r
+            })
+        })
+        .collect()
 }
 
 fn solve_phonon_response(
@@ -488,22 +555,20 @@ fn solve_phonon_response(
 /// the long-range electrostatics of a lattice vibration — without it a polar crystal's LO and TO
 /// branches stay degenerate at `q → 0`, which is wrong by an amount that is not small.
 ///
-/// In this model the cell dipole is `Σ_b Q_b R_b + Σ_b μ_b`, with `μ_b` the on-site `sp`
-/// hybridization moment the SCF already reports. Differentiating,
+/// Two terms: the atom's own charge moving with it, and the electrons rearranging,
 ///
 /// ```text
-/// Z*_{a,αβ} = Q_a δ_αβ  +  Σ_b R_{b,α} ∂Q_b/∂u_{a,β}  +  Σ_b ∂μ_{b,α}/∂u_{a,β}
+/// Z*_{a,αβ} = Q_a δ_αβ  −  2f Σ_k w_k Re( r^α_vo(k)* · U^{aβ}_vo(k) )
 /// ```
 ///
-/// The first term is the atom's own charge moving. The other two are the electrons
-/// rearranging, and they come from the same CPHF the Hessian uses.
+/// with `U` from the same CPHF the Hessian uses and `r_vo` the periodic position operator
+/// (`position_ov`).
 ///
 /// # Why it is well defined under periodic boundary conditions when the dipole is not
 ///
-/// `Σ_b R_b Q_b` depends on the choice of cell origin, and the polarization of a periodic solid
-/// is famously defined only modulo a quantum. The **derivative** is not: charge is conserved, so
-/// `Σ_b ∂Q_b/∂u_a = 0`, and the origin dependence cancels term by term. That is why this is
-/// computable here while an absolute polarization is not.
+/// The polarization of a periodic solid is defined only modulo a quantum. Its **derivative** is
+/// not: this is the derivative of the Berry phase, and it depends neither on the origin nor on
+/// which periodic image of each atom is listed.
 ///
 /// # The check that matters
 ///
@@ -515,6 +580,8 @@ pub fn born_charges(
     params: &Am1Parameters,
     options: &PbcOptions,
 ) -> Result<Vec<[[f64; 3]; 3]>> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let response = solve_phonon_response(molecule, params, options)?;
     born_charges_from_response(molecule, params, &response)
 }
@@ -524,51 +591,14 @@ fn born_charges_from_response(
     params: &Am1Parameters,
     response: &PhononResponse,
 ) -> Result<Vec<[[f64; 3]; 3]>> {
-    let basis = &response.basis;
-    let nat = molecule.atoms.len();
-    let nao = basis.nao;
-    let origin = response
-        .scf
-        .density
-        .get(crate::lattice::ImageOffset::origin())
-        .ok_or_else(|| Am1Error::InvalidInput("density is missing the origin block".into()))?;
-    let charges = crate::pbc::ewald::net_charges(molecule, basis, params, origin)?;
-
-    // One perturbation's response density at a time. Only its **origin** block is read, so
-    // holding all `3N` of them — which is what this did — kept `ndof · n_T · nao²` doubles alive
-    // to use `ndof · nao²` of them.
-    let mut out = vec![[[0.0_f64; 3]; 3]; nat];
-    for a in 0..nat {
+    let origin = response.scf.density.origin()?;
+    let charges = crate::pbc::ewald::net_charges(molecule, &response.basis, params, origin)?;
+    let mut out = vec![[[0.0_f64; 3]; 3]; molecule.atoms.len()];
+    for (a, z) in out.iter_mut().enumerate() {
         for beta in 0..3 {
-            let dp = response.response_density_total(nao, 3 * a + beta);
-            let block = dp
-                .get(crate::lattice::ImageOffset::origin())
-                .ok_or_else(|| {
-                    Am1Error::InvalidInput("response density is missing the origin block".into())
-                })?;
+            let electrons = response.dipole_response(3 * a + beta);
             for alpha in 0..3 {
-                // 1) The atom's own charge moving with it.
-                let mut acc = if alpha == beta { charges[a] } else { 0.0 };
-                for b in 0..nat {
-                    let off = basis.atom_offset[b];
-                    let norb = basis.atom_norb[b];
-                    // 2) Charge transfer: `∂Q_b = −∂p_b`, the population response.
-                    let mut dq = 0.0;
-                    for k in 0..norb {
-                        dq -= block[(off + k, off + k)];
-                    }
-                    let rb = molecule.atoms[b].position;
-                    acc += [rb.x, rb.y, rb.z][alpha] * dq;
-
-                    // 3) The on-site sp hybridization moment, `μ_b = −2 dd_b P_{s,p}`, which the
-                    //    dipole in `crate::scf` also carries. Omitting it would make `Z*` the
-                    //    point-charge Born charge rather than this model's.
-                    let elem = params.element(molecule.atoms[b].z)?;
-                    if norb == 4 {
-                        acc += -2.0 * elem.dd * block[(off, off + 1 + alpha)];
-                    }
-                }
-                out[a][alpha][beta] = acc;
+                z[alpha][beta] = electrons[alpha] + if alpha == beta { charges[a] } else { 0.0 };
             }
         }
     }
@@ -653,8 +683,7 @@ pub fn polarizability(
 /// The one-dimensional Coulomb kernel is a logarithm and has no value without a reference length:
 /// `K₀(|q|ρ) ≈ ln(2/(|q|ρ)) − γ`. `ρ` is the transverse radius the wire's charge is spread over,
 /// there is no natural choice, and it is therefore **required** for a chain and refused rather
-/// than guessed — the same rule [`crate::pbc::ewald1d::AxisConvention`] applies to a charged
-/// chain's energy. Ignored in two and three dimensions, where the kernel needs nothing.
+/// than guessed. Ignored in two and three dimensions, where the kernel needs nothing.
 pub fn dielectric_function(
     molecule: &Molecule,
     params: &Am1Parameters,
@@ -666,6 +695,12 @@ pub fn dielectric_function(
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("a dielectric function needs a cell".into()))?;
     let q_norm = q.norm();
+    if !q_norm.is_finite() {
+        return Err(Am1Error::InvalidInput(format!(
+            "the wavevector must be finite, got ({}, {}, {})",
+            q.x, q.y, q.z
+        )));
+    }
     if q_norm < 1.0e-12 {
         return Err(Am1Error::InvalidInput(
             "the dielectric function is evaluated at a wavevector, and `q = 0` is exactly where \
@@ -708,7 +743,7 @@ pub fn dielectric_function(
             let radius = chain_radius.ok_or_else(|| {
                 Am1Error::InvalidInput(
                     "a chain's dielectric function needs a transverse radius: the 1D Coulomb \
-                     kernel is `2 K₀(|q|ρ)`, a logarithm at small `q`, and it has no value \
+                     kernel is `2 K0(|q|rho)`, a logarithm at small `q`, and it has no value \
                      without one. There is no natural choice, so it is required rather than \
                      guessed."
                         .into(),
@@ -722,7 +757,13 @@ pub fn dielectric_function(
                     "the chain radius must be positive, got {radius}"
                 )));
             }
-            2.0 * bessel_k0(q_norm * radius)
+            let x = q_norm * radius;
+            if x < f64::MIN_POSITIVE {
+                return Err(Am1Error::InvalidInput(format!(
+                    "the chain radius {radius:e} is too small for this q"
+                )));
+            }
+            2.0 * bessel_k0(x)
         }
         _ => {
             return Err(Am1Error::InvalidInput(
@@ -778,43 +819,23 @@ fn bessel_k0(x: f64) -> f64 {
 /// Clamped-ion polarizability `α_αβ = ∂p_α/∂E_β` (Bohr³) and electronic dielectric tensor
 /// `ε_∞,αβ = δ_αβ + 4π α_αβ / Ω`.
 ///
-/// # The approximation, stated plainly
+/// The perturbation is a uniform **macroscopic** field coupled through the periodic position
+/// operator ([`position_ov`]), and the dipole that is read back is the same operator, so `α` is
+/// the second derivative of the energy in a field and the derivative of the Berry-phase
+/// polarization. Clamped-ion: the nuclei do not move.
 ///
-/// The perturbation is a uniform field coupled to this model's own dipole operator: `+E·R_a` on
-/// atom `a`'s diagonal, and `+E_i · dd_a` on its `s`–`p_i` block. That is the same dipole the
-/// SCF reports and the same one [`born_charges`] differentiates, so the three are consistent
-/// with each other.
+/// `tests/pbc_dielectric.rs` holds it against finite oligomers, against the Berry phase in a
+/// finite field ([`crate::pbc::finite_field`]), and against a change of the image each atom is
+/// listed in. It converges with the k mesh as the band structure does.
 ///
-/// It is **not** the Berry-phase polarization: this is the standard tight-binding / clamped-ion
-/// treatment, and the position operator it uses is not a well-defined periodic operator, since
-/// `R_a` is fixed only modulo a lattice vector.
-///
-/// # The origin dependence that does not appear
-///
-/// The obvious worry is that such a perturbation depends on where the cell origin is put. It
-/// does not, and the reason is worth stating because it is the same reason [`born_charges`] is
-/// well defined:
-///
-/// * shifting the origin adds a **constant** to the whole diagonal of the perturbation, which
-///   moves every orbital energy by the same amount and leaves the response untouched; and
-/// * the response conserves charge, `Σ_b ∂Q_b/∂E = 0`, so `Σ_b R_b ∂Q_b/∂E` is origin
-///   independent term by term.
-///
-/// Returns `(α, ε_∞)`: the clamped-ion electronic polarizability and the dielectric tensor built
-/// from it, each a Cartesian 3 × 3.
-///
-/// This is measured, not argued: [`dielectric_origin_sensitivity`] recomputes `ε_∞` with the
-/// cell shifted, and `tests/pbc_dielectric.rs` finds **1.6 × 10⁻¹⁵** — machine precision —
-/// for a shift of 1.7 Bohr along the periodic axis.
-///
-/// What remains approximate is the *clamped-ion, dipole* character of the operator itself, which
-/// no amount of origin invariance fixes. For a system where charge circulates around the
-/// periodic loop rather than responding locally, this is not the right quantity.
+/// Returns `(α, ε_∞)`, each a Cartesian 3 × 3.
 fn polarizability_and_dielectric(
     molecule: &Molecule,
     params: &Am1Parameters,
     options: &PbcOptions,
 ) -> Result<DielectricTensors> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let cell = molecule
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("a dielectric response needs a cell".into()))?;
@@ -826,37 +847,12 @@ fn polarizability_and_dielectric(
     // calculation, not a different denominator.
 
     let response = solve_field_response(molecule, params, options)?;
-    let basis = &response.basis;
-    let nao = basis.nao;
-    let nat = molecule.atoms.len();
-
-    // `α_αβ = ∂p_α/∂E_β`, with `p` the same dipole the field couples to. One perturbation at a
-    // time — there are only three here, but each is `n_T · nao²` and only its origin block is read.
+    // `α_αβ = ∂p_α/∂E_β`, with `p` the same dipole the field couples to.
     let mut alpha = [[0.0_f64; 3]; 3];
     for beta in 0..3 {
-        let dp = response.response_density_total(nao, beta);
-        let block = dp
-            .get(crate::lattice::ImageOffset::origin())
-            .ok_or_else(|| {
-                Am1Error::InvalidInput("response density is missing the origin block".into())
-            })?;
-        for a in 0..nat {
-            let elem = params.element(molecule.atoms[a].z)?;
-            let off = basis.atom_offset[a];
-            let norb = basis.atom_norb[a];
-            let mut dq = 0.0;
-            for k in 0..norb {
-                dq -= block[(off + k, off + k)];
-            }
-            let r = molecule.atoms[a].position;
-            for (av, rv) in [r.x, r.y, r.z].iter().enumerate() {
-                alpha[av][beta] += rv * dq;
-            }
-            if norb == 4 {
-                for av in 0..3 {
-                    alpha[av][beta] += -2.0 * elem.dd * block[(off, off + 1 + av)];
-                }
-            }
+        let p = response.dipole_response(beta);
+        for (row, p) in alpha.iter_mut().zip(p) {
+            row[beta] = p;
         }
     }
 
@@ -912,11 +908,11 @@ pub fn dielectric_tensor(
         .ok_or_else(|| Am1Error::InvalidInput("a dielectric tensor needs a cell".into()))?;
     if !cell.is_fully_periodic() {
         return Err(Am1Error::InvalidInput(
-            "the electronic dielectric tensor is three-dimensional: ε∞ = 1 + 4πα/Ω needs Ω to be \
+            "the electronic dielectric tensor is three-dimensional: eps_inf = 1 + 4*pi*alpha/Omega needs Omega to be \
              a volume, and a chain or a slab has only a length or an area. Two things are \
-             available instead. `pbc::polarizability` returns the same α this would and leaves \
+             available instead. `pbc::polarizability` returns the same alpha this would and leaves \
              the conversion alone. `pbc::dielectric_tensor_with_extent` does the conversion, once \
-             you name the thickness (slab) or cross-section (wire) the supercell does not fix — \
+             you name the thickness (slab) or cross-section (wire) the supercell does not fix -- \
              it is a claim about where the material stops, so it is an argument rather than a \
              default."
                 .into(),
@@ -927,15 +923,15 @@ pub fn dielectric_tensor(
 
 /// How much [`dielectric_tensor`] moves when the cell origin is shifted by `shift` (Bohr).
 ///
-/// The honest measure of the position-operator approximation. Zero would mean the result is
-/// origin-independent after all; a large number means the field perturbation is not describing
-/// this system's response and the dielectric tensor should not be relied on.
+/// It should not move at all, so this is a check on the arithmetic and on nothing else.
 pub fn dielectric_origin_sensitivity(
     molecule: &Molecule,
     params: &Am1Parameters,
     options: &PbcOptions,
     shift: crate::math::Vec3,
 ) -> Result<f64> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let (_, base) = dielectric_tensor(molecule, params, options)?;
     let mut shifted = molecule.clone();
     for atom in &mut shifted.atoms {
@@ -959,68 +955,37 @@ fn solve_field_response(
 ) -> Result<PhononResponse> {
     let ground = solve_channel_ground(molecule, params, options, "field response")?;
 
-    // The field perturbation is on-site, so it lives entirely in the `T = 0` block and carries
-    // no Bloch phase — which is exactly why it can reuse the phonon CPHF unchanged.
-    //
-    // The operator itself comes from `crate::dipole`, not from a copy written out here. There
-    // are three consumers of this sign convention — the molecular field, this periodic field
-    // response, and the Born charges — and a second transcription of `+R_a` on the diagonal
-    // plus `+dd` on both `(s, p_β)` and `(p_β, s)` is a place for them to drift apart silently.
-    // A sign error here does not fail: it returns a plausible polarizability.
-    //
-    // It is also **spin-independent**: a one-electron operator couples to both channels the same
-    // way, so the same three blocks are projected onto each channel's own orbitals. What differs
-    // between the channels is the orbitals, and — through the CPHF — how they respond.
-    let nao = ground.basis.nao;
-    let m = crate::dipole::dipole_operator(molecule, &ground.basis, params)?;
-    let mut blocks: Vec<RealSpaceBlocks> = (0..3)
-        .map(|_| RealSpaceBlocks::zeros(&ground.translations, nao))
+    // The perturbation is the position operator itself. It is spin-independent: what differs
+    // between the channels is the orbitals it is projected onto and, through the CPHF, how they
+    // respond.
+    let govs = ground
+        .position
+        .iter()
+        .map(|channel| channel.iter().map(|axes| axes.to_vec()).collect())
         .collect();
-    for (beta, block) in blocks.iter_mut().enumerate() {
-        let origin = block.origin_mut()?;
-        for mu in 0..nao {
-            for nu in 0..nao {
-                origin[(mu, nu)] += m[beta][(mu, nu)];
-            }
-        }
-    }
-
-    let mut govs = Vec::with_capacity(ground.orbitals.len());
-    for channel in &ground.orbitals {
-        let mut per_channel = Vec::with_capacity(channel.len());
-        for orb in channel {
-            let mut per_k = Vec::with_capacity(3);
-            for block in &blocks {
-                let fk = block.bloch_sum(&orb.k);
-                per_k.push(project_ov(&fk, orb));
-            }
-            per_channel.push(per_k);
-        }
-        govs.push(per_channel);
-    }
-
     ground.into_response(molecule, params, options, govs)
 }
-/// The long-range correction matrix for this cell, or `None`.
+/// Every long-range correction this cell's Hamiltonian carries, or `None`.
 ///
-/// `params` carries the Klopman–Ohno tail, which needs each element's `ρ⁰`. Every consumer passes
-/// it, because the tail shifts the Fock diagonal: a response built without it while the SCF was
-/// built with it would be a response to a different Hamiltonian.
-pub(crate) fn long_range_delta(
+/// One constructor for the SCF and each of its derivatives: a response built with a different set
+/// of corrections would be a response to a different Hamiltonian.
+pub(crate) fn long_range_correction(
     molecule: &Molecule,
     params: &Am1Parameters,
+    basis: &Basis,
     neighbors: &NeighborList,
     options: &PbcOptions,
-) -> Result<Option<Matrix>> {
-    Ok(crate::pbc::ewald::LongRangeMonopole::for_molecule_with(
+) -> Result<Option<crate::pbc::ewald::LongRangeMonopole>> {
+    crate::pbc::ewald::LongRangeMonopole::for_model(
         molecule,
-        options
-            .klopman_ohno_tail
-            .then_some((params, options.realspace_cutoff)),
+        params,
+        basis,
         neighbors,
         options.ewald,
-    )?
-    .map(|(m, _)| m.delta))
+        options
+            .klopman_ohno_tail
+            .then_some(options.realspace_cutoff),
+    )
 }
 
 /// A complex `n_vir × n_occ` block, stored as two real matrices.
@@ -1104,6 +1069,21 @@ pub(crate) fn spin_populations(
         )));
     }
     Ok((n_alpha, n_beta.max(0.0)))
+}
+
+/// Refuse a closed-shell state whose bands are not all full or empty, or that has no gap.
+pub(crate) fn require_insulator(
+    fock: &RealSpaceBlocks,
+    basis: &Basis,
+    (molecule, params): (&Molecule, &Am1Parameters),
+    options: &PbcOptions,
+) -> Result<()> {
+    let Some(cell) = &molecule.cell else {
+        return Ok(());
+    };
+    let points = options.resolve_kpoints(cell)?;
+    let occupancy = closed_shell_occupancy(molecule, params, options)?;
+    solve_orbitals(fock, &points, basis, occupancy, options).map(|_| ())
 }
 
 /// Diagonalize the converged Fock at every k and classify the levels.
@@ -1201,6 +1181,9 @@ fn solve_orbitals(
             cv_re,
             cv_im,
         });
+    }
+    if options.require_integer_occupations {
+        crate::fermi::require_gap(&fermi_levels, &occ.fractions, nao)?;
     }
     Ok(out)
 }
@@ -1410,13 +1393,13 @@ fn skeleton(
     // eV/Bohr² on a water chain. A hydrogen chain does **not** show it, because its net atomic
     // charges vanish by symmetry and so does the correction's derivative — which is why the
     // first three tests here passed while the code was still wrong.
-    if let Some((_, kernel)) =
-        crate::pbc::ewald::LongRangeMonopole::for_molecule(molecule, neighbors, options.ewald)?
-    {
+    if let Some(monopole) = long_range_correction(molecule, params, basis, neighbors, options)? {
+        if let Some(s) = &monopole.surface {
+            crate::pbc::surface::PhasedSurface::at_rest(s, origin)?
+                .add_skeleton(|i, j, v| hess[(i, j)] += v[0]);
+        }
         let charges = crate::pbc::ewald::net_charges(molecule, basis, params, origin)?;
-        for (c, d, block) in crate::pbc::ewald::LongRangeMonopole::energy_hessian(
-            molecule, neighbors, &kernel, &charges,
-        )? {
+        for (c, d, block) in monopole.energy_hessian(molecule, &charges) {
             for i in 0..3 {
                 for j in 0..3 {
                     hess[(3 * c + i, 3 * d + j)] += block[i][j];
@@ -1632,12 +1615,19 @@ fn perturbed_fock_realspace(
     // diagonal, at `T = 0`. This is the term that lets the CPHF see the atomic charges
     // rearranging in response to a displacement; without it the response half is as wrong as
     // the skeleton half was without its counterpart.
-    if let Some((_, kernel)) =
-        crate::pbc::ewald::LongRangeMonopole::for_molecule(molecule, neighbors, options.ewald)?
-    {
-        let cell = molecule.cell.ok_or_else(|| {
-            Am1Error::InvalidInput("the long-range kernel exists, so a cell must too".into())
-        })?;
+    if let Some(monopole) = long_range_correction(molecule, params, basis, neighbors, options)? {
+        if let Some(s) = &monopole.surface {
+            let s = crate::pbc::surface::PhasedSurface::at_rest(s, origin)?;
+            for c in 0..nat {
+                for axis in 0..3 {
+                    let change = s.fock_of_displacement(c, axis).0;
+                    let onto = out[3 * c + axis].origin_mut()?.as_mut_slice();
+                    for (f, x) in onto.iter_mut().zip(change.as_slice()) {
+                        *f += x;
+                    }
+                }
+            }
+        }
         let charges = crate::pbc::ewald::net_charges(molecule, basis, params, origin)?;
 
         // Every `Δ'(R_b − R_a)` once, into a table, instead of recomputing it inside the loops.
@@ -1658,7 +1648,7 @@ fn perturbed_fock_realspace(
                 .par_iter()
                 .map(|&(a, b)| {
                     let r = molecule.atoms[b].position - molecule.atoms[a].position;
-                    crate::pbc::ewald::delta_gradient(r, &cell, &neighbors.translations, &kernel)
+                    monopole.pair_gradient(a, b, r)
                 })
                 .collect();
             let mut t = vec![crate::math::Vec3::zero(); nat * nat];
@@ -1693,10 +1683,30 @@ fn perturbed_fock_realspace(
             }
         }
     }
+    // An atom carries its basis functions through the external potential, `+F·R` on its diagonal.
+    if let Some(field) = options.electric_field {
+        for (a, off) in basis.atom_offset.iter().enumerate() {
+            for (axis, f) in field.to_array().into_iter().enumerate() {
+                let blk = out[3 * a + axis].origin_mut()?;
+                for k in 0..basis.atom_norb[a] {
+                    blk[(off + k, off + k)] += f;
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
-/// Solve the CPHF at every k for every perturbation, by damped fixed-point iteration.
+/// Solve the CPHF at every k for every perturbation.
+///
+/// With `D` the orbital-energy differences the equations are `U + D⁻¹K U = −D⁻¹G`, linear in `U`,
+/// and they are solved by minimal residuals: each step applies the operator once and takes the
+/// combination of everything tried so far with the smallest remainder. That cannot diverge. The
+/// damped fixed point this replaces did, whenever `D⁻¹K` had an eigenvalue outside its circle: at
+/// `10³⁸` for a hydroxyl chain, and for a boron-nitride sheet.
+///
+/// One perturbation at a time, because holding the response densities of all `3N` was once the
+/// largest allocation in the crate.
 #[allow(clippy::too_many_arguments)]
 fn solve_cphf(
     molecule: &Molecule,
@@ -1713,124 +1723,176 @@ fn solve_cphf(
 ) -> Result<Vec<Vec<Vec<COv>>>> {
     let ndof = gov[0][0].len();
     let nao = basis.nao;
-    let delta = long_range_delta(molecule, params, neighbors, options)?;
+    let delta = long_range_correction(molecule, params, basis, neighbors, options)?;
     let zero_core = RealSpaceBlocks::zeros(translations, nao);
     // `G^σ(ΔP) = J(ΔP_tot) − K(ΔP_σ)`: restricted, one channel carries both spins and the
     // exchange runs at half weight; unrestricted, each channel contracts its own `ΔP_σ` in full.
     let scale = crate::pbc::scf::exchange_scale_for(fill);
 
-    // Start from the uncoupled solution, `U = −G/(ε_a − ε_i)`.
-    let mut u: Vec<Vec<Vec<COv>>> = orbitals
-        .iter()
-        .zip(gov)
-        .map(|(orbs, g)| {
-            orbs.iter()
-                .enumerate()
-                .map(|(ki, orb)| {
-                    (0..ndof)
-                        .map(|x| divide_by_denominator(&g[ki][x], orb))
-                        .collect()
-                })
-                .collect()
-        })
-        .collect();
-
-    for iteration in 0..options.cphf_max_iter {
-        let mut worst = 0.0_f64;
-        // One response density and one response Fock per perturbation, per spin channel.
-        let mut next: Vec<Vec<Vec<COv>>> = orbitals
+    // `U + D⁻¹ K U` for one perturbation, `[channel][k]`.
+    let apply = |u: &Vec<Vec<COv>>| -> Result<Vec<Vec<COv>>> {
+        let dp_channel: Vec<RealSpaceBlocks> = u
             .iter()
-            .map(|orbs| orbs.iter().map(|_| Vec::with_capacity(ndof)).collect())
+            .zip(orbitals)
+            .map(|(uc, orbs)| response_density_one(uc, orbs, translations, nao, fill))
             .collect();
-
-        for x in 0..ndof {
-            // **This perturbation's** response densities, built here and dropped at the end of the
-            // iteration rather than all `3N` up front. The work is the same either way — the loop
-            // nest is identical, only its order changed — but the resident set goes from
-            // `(1 + n_channels) · ndof · n_T · nao²` doubles to `(1 + n_channels) · n_T · nao²`.
-            // That is a factor of `3N` on what was the largest array in this solver.
-            //
-            // Each channel's density, and their sum. The **sum** drives the Coulomb half of the
-            // kernel and the long-range term, which is what couples the two spins: solving them
-            // independently would drop `J(ΔP_β)` from `G^α` entirely.
-            let dp_channel: Vec<RealSpaceBlocks> = u
-                .iter()
-                .zip(orbitals)
-                .map(|(uc, orbs)| response_density_one(uc, orbs, translations, nao, fill, x))
-                .collect();
-            let mut dp_total = dp_channel[0].clone();
-            for extra in &dp_channel[1..] {
-                dp_total.add_assign(extra);
-            }
-
-            for (ci, orbs) in orbitals.iter().enumerate() {
+        // The **sum** drives the Coulomb half of the kernel and the long-range term, which is
+        // what couples the two spins.
+        let mut dp_total = dp_channel[0].clone();
+        for extra in &dp_channel[1..] {
+            dp_total.add_assign(extra);
+        }
+        orbitals
+            .iter()
+            .zip(&dp_channel)
+            .zip(u)
+            .map(|((orbs, dp), uc)| {
                 let dfock = crate::pbc::scf::build_realspace_fock(
                     &zero_core,
                     pairs,
                     dp_total.origin()?,
-                    &dp_channel[ci],
+                    dp,
                     scale,
                     basis,
                     molecule,
                     params,
                     None,
                 )?;
-                // The long-range term of the response uses the population form, not the
-                // net-charge form: only the part linear in `P` belongs in an operator that must
-                // be linear in its argument. See `crate::fock::build_fock_spin_with`. It reads
-                // the **total** response density — it is a Coulomb term and both spins feed it.
-                let dfock = add_response_long_range(
-                    dfock,
-                    molecule,
-                    basis,
-                    params,
-                    delta.as_ref(),
-                    &dp_total,
-                )?;
-                for (ki, orb) in orbs.iter().enumerate() {
-                    let fk = dfock.bloch_sum(&orb.k);
-                    let projected = project_ov(&fk, orb);
-                    let mut combined = gov[ci][ki][x].clone();
-                    for i in 0..combined.re.len() {
-                        combined.re[i] += projected.re[i];
-                        combined.im[i] += projected.im[i];
-                    }
-                    let candidate = divide_by_denominator(&combined, orb);
-                    for i in 0..candidate.re.len() {
-                        worst = worst
-                            .max((candidate.re[i] - u[ci][ki][x].re[i]).abs())
-                            .max((candidate.im[i] - u[ci][ki][x].im[i]).abs());
-                    }
-                    next[ci][ki].push(candidate);
-                }
+                // The population form of the long-range term: only the part linear in `P` belongs
+                // in an operator that must be linear in its argument.
+                let dfock =
+                    add_response_long_range(dfock, molecule, basis, delta.as_ref(), &dp_total)?;
+                Ok(orbs
+                    .iter()
+                    .zip(uc)
+                    .map(|(orb, u)| {
+                        let mut out =
+                            divide_by_denominator(&project_ov(&dfock.bloch_sum(&orb.k), orb), orb);
+                        for (o, u) in out.re.iter_mut().zip(&u.re) {
+                            *o = u - *o;
+                        }
+                        for (o, u) in out.im.iter_mut().zip(&u.im) {
+                            *o = u - *o;
+                        }
+                        out
+                    })
+                    .collect())
+            })
+            .collect()
+    };
+
+    let mut out: Vec<Vec<Vec<COv>>> = orbitals
+        .iter()
+        .map(|orbs| orbs.iter().map(|_| Vec::with_capacity(ndof)).collect())
+        .collect();
+    let mut iterations = 0;
+    for x in 0..ndof {
+        // Start from the uncoupled solution.
+        let rhs: Vec<Vec<COv>> = orbitals
+            .iter()
+            .zip(gov)
+            .map(|(orbs, g)| {
+                orbs.iter()
+                    .zip(g)
+                    .map(|(orb, g)| divide_by_denominator(&g[x], orb))
+                    .collect()
+            })
+            .collect();
+        let mut u = rhs.clone();
+        let mut residual = rhs;
+        axpy_ov(&mut residual, -1.0, &apply(&u)?);
+        // A direction and what the operator makes of it, each per spin channel and k point.
+        type Rotation = Vec<Vec<COv>>;
+        let mut directions: Vec<(Rotation, Rotation)> = Vec::new();
+        for iteration in 0.. {
+            crate::interrupt::check()?;
+            let worst = max_ov(&residual);
+            if worst < options.cphf_tol {
+                iterations = iterations.max(iteration);
+                break;
             }
-        }
-        // Damped update; the fixed-point step is the preconditioned residual, so `worst` is
-        // directly comparable to the molecular solver's convergence measure.
-        for (ci, per_c) in next.into_iter().enumerate() {
-            for (ki, per_k) in per_c.into_iter().enumerate() {
-                for (x, cand) in per_k.into_iter().enumerate() {
-                    for i in 0..cand.re.len() {
-                        u[ci][ki][x].re[i] = 0.5 * u[ci][ki][x].re[i] + 0.5 * cand.re[i];
-                        u[ci][ki][x].im[i] = 0.5 * u[ci][ki][x].im[i] + 0.5 * cand.im[i];
-                    }
-                }
+            if iteration >= options.cphf_max_iter || !worst.is_finite() {
+                return Err(Am1Error::CphfNotConverged {
+                    perturbations: ndof,
+                    iterations: iteration,
+                    residual: worst,
+                    unstable: false,
+                });
             }
+            let mut p = residual.clone();
+            let mut ap = apply(&p)?;
+            for (q, aq) in &directions {
+                let c = dot_ov(aq, &ap);
+                axpy_ov(&mut p, -c, q);
+                axpy_ov(&mut ap, -c, aq);
+            }
+            let norm = dot_ov(&ap, &ap).sqrt();
+            if norm > 0.0 {
+                scale_ov(&mut p, 1.0 / norm);
+                scale_ov(&mut ap, 1.0 / norm);
+            }
+            let c = dot_ov(&ap, &residual);
+            axpy_ov(&mut u, c, &p);
+            axpy_ov(&mut residual, -c, &ap);
+            if directions.len() == CPHF_HISTORY {
+                directions.remove(0);
+            }
+            directions.push((p, ap));
         }
-        if worst < options.cphf_tol {
-            return Ok(u);
-        }
-        if iteration + 1 == options.cphf_max_iter {
-            return Err(Am1Error::CphfNotConverged {
-                perturbations: ndof,
-                iterations: options.cphf_max_iter,
-                residual: worst,
-                // See the note in `pbc::dfpt`: this solver has no curvature test either.
-                unstable: false,
-            });
+        for (out, u) in out.iter_mut().zip(u) {
+            for (out, u) in out.iter_mut().zip(u) {
+                out.push(u);
+            }
         }
     }
-    Ok(u)
+    Ok(out)
+}
+
+/// Directions [`solve_cphf`] keeps. Most responses converge in ten to fifteen.
+const CPHF_HISTORY: usize = 24;
+
+fn dot_ov(a: &[Vec<COv>], b: &[Vec<COv>]) -> f64 {
+    let pairs = a.iter().flatten().zip(b.iter().flatten());
+    pairs
+        .map(|(a, b)| {
+            let re: f64 = a.re.iter().zip(&b.re).map(|(x, y)| x * y).sum();
+            let im: f64 = a.im.iter().zip(&b.im).map(|(x, y)| x * y).sum();
+            re + im
+        })
+        .sum()
+}
+
+fn axpy_ov(y: &mut [Vec<COv>], c: f64, x: &[Vec<COv>]) {
+    for (y, x) in y.iter_mut().flatten().zip(x.iter().flatten()) {
+        for (y, x) in y.re.iter_mut().zip(&x.re) {
+            *y += c * x;
+        }
+        for (y, x) in y.im.iter_mut().zip(&x.im) {
+            *y += c * x;
+        }
+    }
+}
+
+fn scale_ov(y: &mut [Vec<COv>], c: f64) {
+    for y in y.iter_mut().flatten() {
+        y.re.iter_mut().chain(&mut y.im).for_each(|v| *v *= c);
+    }
+}
+
+/// The largest component, and NaN if there is one.
+fn max_ov(y: &[Vec<COv>]) -> f64 {
+    y.iter()
+        .flatten()
+        .flat_map(|y| y.re.iter().chain(&y.im))
+        .fold(0.0, |m: f64, v| {
+            if v.is_nan() {
+                *v
+            } else if m.is_nan() {
+                m
+            } else {
+                m.max(v.abs())
+            }
+        })
 }
 
 /// `U = −G / (ε_a − ε_i)`, with degenerate pairs dropped.
@@ -1851,31 +1913,15 @@ fn divide_by_denominator(g: &COv, orb: &KOrbitals) -> COv {
     out
 }
 
-/// `ΔP(0,T) = Σ_k w_k e^{−ik·T} f·[C_v U C_o† + h.c.]`, one set of blocks per perturbation.
-///
-/// `fill` is what one orbital holds: 2 for a restricted spin pair, 1 for one unrestricted channel.
 /// `ΔP(0,T) = Σ_k w_k e^{−ik·T} f·[C_v U C_o† + h.c.]` for **one** perturbation.
 ///
 /// `fill` is what one orbital holds: 2 for a restricted spin pair, 1 for one unrestricted channel.
-///
-/// # One at a time, deliberately
-///
-/// This used to build all `3N` of them and hand back a `Vec`. The work is identical either way —
-/// the loop nest is the same, only its order changed — but the *resident* set is not: the caller
-/// uses one perturbation at a time, so holding all of them cost `ndof · n_T · nao²` doubles where
-/// `n_T · nao²` will do. That is a factor of `3N` on what was the largest array in the `q = 0`
-/// response, and on a hundred-atom cell with a hundred translations it is gigabytes.
-///
-/// The CPHF also kept a **second** copy of the same size, the summed `ΔP_tot` the spin channels
-/// couple through. Streaming removes that too: the sum is over channels, not over perturbations,
-/// so at one `x` it is one block set.
 fn response_density_one(
-    u: &[Vec<COv>],
+    u: &[COv],
     orbitals: &[KOrbitals],
     translations: &[crate::lattice::ImageOffset],
     nao: usize,
     fill: f64,
-    x: usize,
 ) -> RealSpaceBlocks {
     let mut out_x = RealSpaceBlocks::zeros(translations, nao);
     for (ki, orb) in orbitals.iter().enumerate() {
@@ -1891,7 +1937,7 @@ fn response_density_one(
         let mut u_im = Matrix::zeros(nv, no);
         for vi in 0..nv {
             for oi in 0..no {
-                let (ur, ui) = u[ki][x].get_flat(vi * no + oi);
+                let (ur, ui) = u[ki].get_flat(vi * no + oi);
                 u_re[(vi, oi)] = ur;
                 u_im[(vi, oi)] = ui;
             }
@@ -1936,16 +1982,17 @@ fn response_density_one(
 }
 
 /// Apply the long-range monopole response — the part linear in `P` only.
-fn add_response_long_range(
+pub(crate) fn add_response_long_range(
     mut fock: RealSpaceBlocks,
     molecule: &Molecule,
     basis: &Basis,
-    params: &Am1Parameters,
-    delta: Option<&Matrix>,
+    correction: Option<&crate::pbc::ewald::LongRangeMonopole>,
     dp: &RealSpaceBlocks,
 ) -> Result<RealSpaceBlocks> {
-    let Some(d) = delta else { return Ok(fock) };
-    let _ = params;
+    let Some(correction) = correction else {
+        return Ok(fock);
+    };
+    let d = &correction.delta;
     let nat = molecule.atoms.len();
     let origin_p = dp.origin()?;
     let mut population = vec![0.0; nat];
@@ -1965,6 +2012,9 @@ fn add_response_long_range(
         for k in 0..basis.atom_norb[a] {
             blk[(off + k, off + k)] += shift;
         }
+    }
+    if let Some(s) = &correction.surface {
+        s.add_to_fock(blk, &s.potentials(&s.moments_of_change(origin_p)));
     }
     Ok(fock)
 }

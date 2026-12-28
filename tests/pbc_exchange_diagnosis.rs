@@ -26,6 +26,8 @@ fn options(exchange_cutoff: Option<f64>) -> Am1Options {
         multiplicity: 3, // carbon's ground state
         realspace_cutoff: 40.0,
         exchange_cutoff,
+        // The guard that keeps this from happening to a user is what is being taken off here.
+        limit_exchange_to_mesh: false,
         ..Am1Options::default()
     }
 }

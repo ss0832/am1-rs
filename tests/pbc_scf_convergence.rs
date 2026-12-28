@@ -33,7 +33,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Methane: `T_d`, so the HOMO is a threefold degenerate `t₂`.
 fn methane() -> Vec<Atom> {

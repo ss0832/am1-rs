@@ -1,45 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! **Why a dense crystal's SCF stalls, and what the solver does about it.**
+//! **A dense crystal's SCF, which used to stall under every accelerator, converges.**
 //!
 //! The frozen-phonon path runs the *molecular* SCF over a supercell, so every phonon calculation
-//! on a solid goes through this solver. On a dense ionic crystal it did not converge, and the
-//! error it produced said `error=NaN`, which reads as an overflow and is not one — the field was
-//! a hardcoded placeholder.
+//! on a solid goes through this solver. Zincblende AlP defeated it through 0.2.3: with a gap of
+//! 183 eV and a DIIS weight of exactly 1.00, `|[F,P]|` settled at 3.8 and stayed there, under
+//! plain iteration, CDIIS and the A-DIIS hybrid alike. This file used to conclude from that
+//! pattern that the fixed point was unreachable and the model outside its domain.
 //!
-//! What actually happens, measured on zincblende AlP (`AM1_SCF_DEBUG=1`):
-//!
-//! ```text
-//!   scf    2  E  -31780.39  dE 2.503e2  dP 5.434e-3  |[F,P]| 8.185e0  gap 182.97 eV  diis w 1.00
-//!   scf  300  E  -31792.79  dE 3.364e-1 dP 2.554e-3  |[F,P]| 3.769e0  gap 184.07 eV  diis w 1.00
-//! ```
-//!
-//! * the gap is **183 eV** — the occupied set cannot change identity, so this is not a band
-//!   crossing;
-//! * the DIIS weight is pinned at **1.00** — A-DIIS coefficients live on the simplex, so this is
-//!   not a runaway extrapolation either;
-//! * `|[F,P]|` plateaus at **3.8** and stays there.
-//!
-//! The obvious next suspect is the accelerator — A-DIIS interpolates among past Focks and cannot
-//! escape a plateau, and `|[F,P]|` never falls below `adiis_switch`, so the hybrid never hands
-//! over to CDIIS. [`the_accelerator_that_stalls_and_the_one_that_does_not`] tests that directly,
-//! and rules it out: **plain iteration, CDIIS and the hybrid all fail identically.** Damping the
-//! density does not rescue it either, down to a mixing of 0.05.
-//!
-//! So it is not the accelerator and not the mixing: the aufbau fixed point is not reachable for
-//! this system by any of them. With `max_image_overlap = 0.20` against NDDO's assumption of zero,
-//! the reading is that the model is outside its domain. `docs/pbc.md` records which route does
-//! work for such a system (DFPT, on a converged k-mesh).
+//! That conclusion was wrong, and it is worth keeping the reason. All three share the aufbau
+//! step, and it was the aufbau step that cycled: none of them ever asked whether the energy was
+//! going down. The direct minimization behind them now does (`src/scf_engine.rs`), and the state
+//! it finds is the same from all three.
 
 use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
 use am1_rs::scf::{run_am1, Am1Options, ScfAccelerator};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// Zincblende AlP in its two-atom fcc primitive cell — a dense, gapped, entirely ordinary
-/// semiconductor, and one the molecular solver could not converge.
+/// semiconductor, and one the molecular solver could not converge through 0.2.3.
 fn alp() -> Molecule {
     let a = 5.463 * ANG;
     Molecule::new(vec![
@@ -69,13 +51,15 @@ fn options(accel: ScfAccelerator) -> Am1Options {
         exchange_cutoff: Some(20.0),
         max_scf: 400,
         accelerator: accel,
+        // Two atoms at Γ with the exchange summed far past the cell is a meaningless energy and a
+        // very hard fixed point, and only the second is wanted here.
+        limit_exchange_to_mesh: false,
         ..Am1Options::default()
     }
 }
 
-/// The measurement the module documentation quotes: which accelerator gets there.
 #[test]
-fn the_accelerator_that_stalls_and_the_one_that_does_not() {
+fn every_accelerator_converges_a_dense_crystal_to_one_state() {
     let params = Am1Parameters::standard().unwrap();
     let mol = alp();
     let mut outcomes = Vec::new();
@@ -92,17 +76,18 @@ fn the_accelerator_that_stalls_and_the_one_that_does_not() {
             ),
             Err(e) => eprintln!("    {name:14} FAILED: {e}"),
         }
-        outcomes.push((name, r.is_ok()));
+        outcomes.push((name, r.ok().map(|r| r.total_ev)));
     }
-    // The point of this test is the *pattern*: no Fock-space accelerator reaches the fixed point
-    // here. If one of them ever does, the diagnosis in this file's header is wrong and should be
-    // revisited rather than quietly outlived.
-    assert!(
-        outcomes.iter().all(|(_, ok)| !ok),
-        "an accelerator now converges zincblende AlP where none did. That is good news, and it \
-         means the conclusion recorded in this file's header -- that the failure is the model's \
-         domain rather than the solver -- needs re-deriving: {outcomes:?}"
-    );
+    let energies: Vec<f64> = outcomes
+        .iter()
+        .map(|(name, r)| r.unwrap_or_else(|| panic!("`{name}` does not converge zincblende AlP")))
+        .collect();
+    for e in &energies {
+        assert!(
+            (e - energies[0]).abs() < 1.0e-5,
+            "the accelerators converge to different states: {outcomes:?}"
+        );
+    }
 }
 
 /// A failure has to *say* what it was.

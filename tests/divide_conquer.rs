@@ -16,7 +16,7 @@ use am1_rs::{
     closed_form_gradient, run_am1, Am1Options, Am1Parameters, Atom, Molecule, ScfReference, Vec3,
 };
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A chain of water molecules along x: a gapped, genuinely extended system with real
 /// intermolecular interactions, so the buffer has something to do.

@@ -31,7 +31,7 @@ use am1_rs::pbc::berry::berry_polarization;
 use am1_rs::pbc::{KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn options(mesh: [usize; 3]) -> PbcOptions {
     PbcOptions {

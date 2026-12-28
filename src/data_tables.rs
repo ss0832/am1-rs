@@ -5,7 +5,7 @@
 //! The per-element parameters (`U_ss … alpha` plus the core-core Gaussian `K/L/M` triples) live
 //! in the embedded CSVs below. The isolated-atom occupation *coefficients* are closed forms in
 //! `(n_s, n_p)` reproducing MOPAC's `calpar.f`. [`EHEAT_KCAL`] tabulates the same quantity as
-//! MOPAC's `eheat` and mostly agrees with it; `third_party/mopac/README.md` (Apache-2.0,
+//! MOPAC's `eheat`; `third_party/mopac/README.md` (Apache-2.0,
 //! Copyright 2021 Virginia Polytechnic Institute and State University) records where they differ
 //! and what was checked. [`MASS`] is **not** MOPAC's table -- its values are modern IUPAC
 //! standard atomic weights, which differ from MOPAC's older set for a dozen elements. [`QN`],
@@ -83,16 +83,14 @@ pub const N_P: [f64; 87] = [
 /// index 66 in place; the entries between were simply the wrong atom's value.
 ///
 /// Zero above Z = 56 means this crate has no value, not that none exists: MOPAC tabulates the
-/// lanthanides and this table does not, and eighteen entries at Z <= 86 differ from MOPAC's
-/// current release (sodium 25.850 against 25.650, vanadium 122.300 against 122.900). Neither
-/// matters for any element a parameter set covers.
+/// lanthanides and technetium and this table does not. Every other entry equals MOPAC 23.2.6's.
 pub const EHEAT_KCAL: [f64; 87] = [
-    0.0, 52.102, 0.0, 38.410, 76.960, 135.700, 170.890, 113.000, 59.559, 18.890, 0.0, 25.850,
-    35.000, 79.490, 108.390, 75.570, 66.400, 28.990, 0.0, 21.420, 42.600, 90.300, 112.300, 122.300,
+    0.0, 52.102, 0.0, 38.410, 76.960, 135.700, 170.890, 113.000, 59.559, 18.890, 0.0, 25.650,
+    35.000, 79.490, 108.390, 75.570, 66.400, 28.990, 0.0, 21.420, 42.600, 90.300, 112.300, 122.900,
     95.000, 67.700, 99.300, 102.400, 102.800, 80.700, 31.170, 65.400, 89.500, 72.300, 54.300,
     26.740, 0.0, 19.600, 39.100, 101.500, 145.500, 172.400, 157.300, 0.0, 155.500, 133.000, 90.000,
     68.100, 26.720, 58.000, 72.200, 63.200, 47.000, 25.517, 0.0, 18.700, 42.500,
-    // 57–71: La–Lu, none of which MOPAC tabulates.
+    // 57–71: La–Lu, left out.
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     // 72–86: Hf–Rn, which used to start at index 58.
     148.000, 186.900, 203.100, 185.000, 188.000, 160.000, 135.200, 88.000, 14.690, 43.550, 46.620,

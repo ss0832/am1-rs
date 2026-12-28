@@ -4,20 +4,17 @@
 //!
 //! Because NDDO works in an orthonormal AO basis, the SCF energy is stationary with respect to
 //! the density, so the nuclear gradient is the derivative of the energy expression at the
-//! **fixed converged density** (there is no Pulay/overlap-constraint term). Three routines are
+//! **fixed converged density** (there is no Pulay/overlap-constraint term). Two routines are
 //! provided:
 //!
 //! * [`closed_form_gradient`] — the primary, **fully closed-form** gradient (forward-mode
 //!   dual-number AD of every integral kernel; radial *and* angular overlap analytic for
 //!   `n ≤ 3`). No SCF re-runs and no finite differences. This is what the optimizer uses.
-//! * [`analytic_gradient`] — the same Hellmann–Feynman gradient with the electronic term taken
-//!   by fixed-density central differences (the core-core term stays closed-form). Kept for the
-//!   open-shell path and as a cross-check.
 //! * [`numerical_gradient`] — a full-SCF central-difference gradient, kept as an independent
 //!   correctness reference (each Cartesian component re-runs the SCF twice).
 
 use crate::basis::Basis;
-use crate::error::Result;
+use crate::error::{Am1Error, Result};
 use crate::fock::build_fock;
 use crate::hamiltonian::build_core;
 use crate::linalg::Matrix;
@@ -28,11 +25,19 @@ use crate::scf::{run_am1, Am1Options, Am1Result};
 use crate::system::Molecule;
 
 /// Electronic energy (eV) at a **fixed density** matrix (no SCF, no core-core term).
+///
+/// For a closed-shell molecule without cutoffs or a field: there are no options to say otherwise,
+/// and a cell is refused.
 pub fn electronic_energy_at_fixed_density(
     molecule: &Molecule,
     params: &Am1Parameters,
     density: &Matrix,
 ) -> Result<f64> {
+    if molecule.cell.is_some() {
+        return Err(Am1Error::InvalidInput(
+            "the fixed-density energy is for molecules; this one has a cell".into(),
+        ));
+    }
     let basis = Basis::build(molecule, params)?;
     let core = build_core(molecule, &basis, params)?;
     let f = build_fock(molecule, &basis, params, &core, density)?;
@@ -51,62 +56,21 @@ pub fn energy_at_fixed_density(
     )
 }
 
-/// Hellmann–Feynman nuclear gradient. `step` is the displacement in Bohr (default 5e-4).
+/// The closed-form gradient, under the name it had while it was a finite difference.
+///
+/// Through 0.2.3 this differentiated a closed-shell, cutoff-free, molecular energy whatever it was
+/// asked for, and was wrong by up to 17 eV/Bohr for radicals, cutoffs and cells.
+#[deprecated(
+    since = "1.0.0",
+    note = "use `closed_form_gradient`; the step is not needed"
+)]
 pub fn analytic_gradient(
     molecule: &Molecule,
     params: &Am1Parameters,
     options: &Am1Options,
-    step: f64,
+    _step: f64,
 ) -> Result<GradientResult> {
-    use rayon::prelude::*;
-
-    let scf = run_am1(molecule, params, options)?;
-    let energy_ev = scf.total_ev;
-    let nat = molecule.atoms.len();
-    let density = scf.density.clone();
-
-    // Core-core repulsion: exact closed-form derivative.
-    let mut gradient = crate::repulsion::core_core_gradient(molecule, params)?;
-
-    // Electronic term: Hellmann-Feynman (fixed converged density) central difference of the
-    // electronic energy only — the 3N components are independent, so run them on rayon.
-    let comps: Vec<(usize, usize)> = (0..nat).flat_map(|a| (0..3).map(move |k| (a, k))).collect();
-    let electronic: Vec<(usize, usize, f64)> = comps
-        .par_iter()
-        .map(|&(a, k)| -> Result<(usize, usize, f64)> {
-            let mut plus = molecule.clone();
-            let mut minus = molecule.clone();
-            displace(&mut plus.atoms[a].position, k, step);
-            displace(&mut minus.atoms[a].position, k, -step);
-            let ep = electronic_energy_at_fixed_density(&plus, params, &density)?;
-            let em = electronic_energy_at_fixed_density(&minus, params, &density)?;
-            Ok((a, k, (ep - em) / (2.0 * step)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (a, k, g) in electronic {
-        match k {
-            0 => gradient[a].x += g,
-            1 => gradient[a].y += g,
-            _ => gradient[a].z += g,
-        }
-    }
-    // The field term in full. `electronic_energy_at_fixed_density` is deliberately field-free —
-    // it is the skeleton energy — so the finite difference above contains no part of it, and this
-    // supplies both halves at once rather than half here and half there.
-    add_external_field_force(molecule, params, options, &density, &mut gradient)?;
-
-    let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-    Ok(GradientResult {
-        scf,
-        energy_ev,
-        gradient,
-        forces,
-        max_gradient,
-    })
+    closed_form_gradient(molecule, params, options)
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +94,13 @@ pub fn numerical_gradient(
     options: &Am1Options,
     step: f64,
 ) -> Result<GradientResult> {
+    if !(step > 0.0 && step.is_finite()) {
+        return Err(Am1Error::InvalidInput(format!(
+            "the finite-difference step must be a positive length, got {step}"
+        )));
+    }
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let scf = run_am1(molecule, params, options)?;
     let energy_ev = scf.total_ev;
     let nat = molecule.atoms.len();
@@ -151,10 +122,7 @@ pub fn numerical_gradient(
     }
 
     let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let max_gradient = crate::optimizer::max_abs(gradient.iter().flat_map(|g| g.to_array()));
 
     Ok(GradientResult {
         scf,
@@ -168,14 +136,26 @@ pub fn numerical_gradient(
 /// Fully closed-form (dual-number) Hellmann–Feynman gradient. The two-electron and
 /// core-attraction integral derivatives, the overlap (radial *and* angular, for valence shells
 /// `n ≤ 3`), and the core-core term are all exact forward-mode AD — no SCF re-runs and no
-/// finite differences. (Heavy elements, `n ≥ 4`, keep a tight 1-D radial overlap difference.)
+/// finite differences.
 /// Falls back to the fixed-density gradient for open-shell (UHF) systems.
 pub fn closed_form_gradient(
     molecule: &Molecule,
     params: &Am1Parameters,
     options: &Am1Options,
 ) -> Result<GradientResult> {
-    let scf = run_am1(molecule, params, options)?;
+    closed_form_gradient_from(None, molecule, params, options)
+}
+
+/// [`closed_form_gradient`] of the state that [`crate::scf::run_am1_from`] finds.
+pub(crate) fn closed_form_gradient_from(
+    near: Option<&crate::scf::Am1Result>,
+    molecule: &Molecule,
+    params: &Am1Parameters,
+    options: &Am1Options,
+) -> Result<GradientResult> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
+    let scf = crate::scf::run_am1_from(near, molecule, params, options)?;
     if scf.unrestricted {
         // Open-shell: spin-resolved closed-form fixed-density (Hellmann–Feynman) gradient.
         let energy_ev = scf.total_ev;
@@ -183,10 +163,7 @@ pub fn closed_form_gradient(
         add_long_range_force(molecule, params, options, &scf.density, &mut gradient)?;
         add_external_field_force(molecule, params, options, &scf.density, &mut gradient)?;
         let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-        let max_gradient = gradient
-            .iter()
-            .flat_map(|g| g.to_array())
-            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let max_gradient = crate::optimizer::max_abs(gradient.iter().flat_map(|g| g.to_array()));
         return Ok(GradientResult {
             scf,
             energy_ev,
@@ -211,10 +188,7 @@ pub fn closed_form_gradient(
     add_long_range_force(molecule, params, options, &scf.density, &mut gradient)?;
     add_external_field_force(molecule, params, options, &scf.density, &mut gradient)?;
     let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let max_gradient = crate::optimizer::max_abs(gradient.iter().flat_map(|g| g.to_array()));
     Ok(GradientResult {
         scf,
         energy_ev,
@@ -280,6 +254,8 @@ pub fn add_long_range_force(
     density: &Matrix,
     gradient: &mut [Vec3],
 ) -> Result<()> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let neighbors = crate::neighbors::NeighborList::build_screened(
         molecule,
         options.realspace_cutoff,
@@ -295,18 +271,34 @@ pub fn add_long_range_force(
             *g += *e;
         }
     }
-    let Some((_, kernel)) =
-        crate::pbc::ewald::LongRangeMonopole::for_molecule(molecule, &neighbors, options.ewald)?
+    if !options.ewald || molecule.cell.is_none() {
+        return Ok(());
+    }
+    let basis = Basis::build(molecule, params)?;
+    let Some(monopole) = crate::pbc::ewald::LongRangeMonopole::for_model(
+        molecule,
+        params,
+        &basis,
+        &neighbors,
+        options.ewald,
+        options
+            .klopman_ohno_tail
+            .then_some(options.realspace_cutoff),
+    )?
     else {
         return Ok(());
     };
-    let basis = Basis::build(molecule, params)?;
     let charges = crate::pbc::ewald::net_charges(molecule, &basis, params, density)?;
-    let extra = crate::pbc::ewald::LongRangeMonopole::energy_gradient(
-        molecule, &neighbors, &kernel, &charges,
-    )?;
-    for (g, e) in gradient.iter_mut().zip(&extra) {
+    for (g, e) in gradient
+        .iter_mut()
+        .zip(&monopole.energy_gradient(molecule, &charges))
+    {
         *g += *e;
+    }
+    if let Some(s) = &monopole.surface {
+        for (g, e) in gradient.iter_mut().zip(&s.gradient(&s.moments(density))) {
+            *g += *e;
+        }
     }
     Ok(())
 }
@@ -498,6 +490,8 @@ pub fn fixed_density_gradient_uhf(
     options: &Am1Options,
     scf: &Am1Result,
 ) -> Result<Vec<Vec3>> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let neighbors = crate::neighbors::NeighborList::build_screened(
         molecule,
         options.realspace_cutoff,
@@ -712,6 +706,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn analytic_matches_full_scf_gradient() {
         // Hellmann–Feynman (fixed-density) gradient must match the full-SCF finite
         // difference on a molecule displaced away from equilibrium (nonzero forces).

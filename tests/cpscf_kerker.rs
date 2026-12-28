@@ -224,7 +224,7 @@ fn every_layer_agrees_on_the_response_tolerance() {
         (
             "python/am1_rs/native.py",
             include_str!("../python/am1_rs/native.py"),
-            "cpscf_tol: float = 1.0e-8",
+            "cpscf_tol: float = 1e-08",
         ),
         (
             "python/am1_rs/ase.py",

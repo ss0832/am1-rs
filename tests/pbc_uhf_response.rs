@@ -43,7 +43,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{born_charges, pbc_hessian, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A hydrogen-fluoride chain: closed shell, polar, and small enough to differentiate.
 fn hf_chain(n: usize, spacing_ang: f64) -> Molecule {

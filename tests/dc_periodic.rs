@@ -36,7 +36,7 @@ use am1_rs::lattice::Lattice;
 use am1_rs::math::Vec3;
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// `n` water molecules in a row, periodic along `x` with the given per-molecule spacing.
 fn water_chain(n: usize, spacing_ang: f64) -> Molecule {

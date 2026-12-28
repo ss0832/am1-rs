@@ -34,7 +34,7 @@ use am1_rs::pbc::phonon::{build_supercell, ForceConstants};
 use am1_rs::pbc::KPoint;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A water molecule in a 4.5 Å cube — compressed, polar, and ill-conditioned on purpose.
 fn water_crystal() -> Molecule {

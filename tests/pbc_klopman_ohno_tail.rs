@@ -39,7 +39,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A dense polar crystal: one hydrogen fluoride per cell. Dense so the neglected tail is not
 /// negligible, polar so the atomic charges — which the correction is weighted by — are not zero.
@@ -254,13 +254,13 @@ fn the_tail_reduces_the_cutoff_dependence_of_the_force_constants() {
     };
 
     let step = |tail: bool| {
-        let (d18, d28, d40) = (run(18.0, tail), run(28.0, tail), run(40.0, tail));
-        (spread(&d18, &d28), spread(&d28, &d40))
+        let (d30, d48, d77) = (run(30.0, tail), run(48.0, tail), run(77.0, tail));
+        (spread(&d30, &d48), spread(&d48, &d77))
     };
     let (near_off, far_off) = step(false);
     let (near_on, far_on) = step(true);
 
-    eprintln!("    |D(0) drift| over 18->28 and 28->40 Bohr, in eV/Bohr^2:");
+    eprintln!("    |D(0) drift| over 30->48 and 48->77 Bohr, in eV/Bohr^2:");
     eprintln!("      without tail: {near_off:.4e}, {far_off:.4e}");
     eprintln!("      with tail   : {near_on:.4e}, {far_on:.4e}");
     eprintln!(
@@ -269,7 +269,7 @@ fn the_tail_reduces_the_cutoff_dependence_of_the_force_constants() {
     );
 
     // The signature, not just the size: untailed, the two intervals are comparable (a logarithm
-    // over ln(28/18) = 0.44 and ln(40/28) = 0.36); tailed, the far one is much the smaller.
+    // over equal steps of the logarithm); tailed, the far one is much the smaller.
     assert!(
         far_off > 0.5 * near_off,
         "without the tail the drift should be roughly logarithmic — comparable steps per equal \

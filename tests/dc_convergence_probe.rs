@@ -17,7 +17,7 @@ use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
 use am1_rs::fermi::Filling;
 use am1_rs::{Am1Options, Am1Parameters, Atom, Molecule, Vec3};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// See `tests/scaling.rs` for why this is 4.0 Å and not ice's 2.76: these molecules get
 /// pseudo-random orientations, so at ice spacing hydrogens end up pointing at each other and the

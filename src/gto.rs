@@ -14,7 +14,7 @@
 //! The published STO-*n*G tables (Hehre, Stewart & Pople) cover `1s`–`3d` at a handful of `n`.
 //! This crate needs `4s`, `4p`, `5s` and `5p` as well — Ge, As, Se, Br, Sb, Te, I and Hg are in
 //! the parameter set — and needs them for whatever `ζ` a parameter file happens to carry. So the
-//! expansion is **solved for** at run time and cached, the same way [`crate::molden::slater_norm`]
+//! expansion is **solved for** at run time and cached, the same way `crate::molden::slater_norm`
 //! is derived rather than copied. Nothing here is taken from a third-party table.
 //!
 //! # What is solved
@@ -329,7 +329,7 @@ fn solve_fit(n: u8, l: u32, ngauss: usize) -> GaussianShell {
     let mut best: Option<(Vec<f64>, Vec<f64>, f64)> = None;
     for alphas in seeds {
         if let Some((coeffs, objective)) = best_contraction(n, l, &alphas) {
-            if best.as_ref().map_or(true, |(_, _, o)| objective > *o) {
+            if best.as_ref().is_none_or(|(_, _, o)| objective > *o) {
                 best = Some((alphas, coeffs, objective));
             }
         }

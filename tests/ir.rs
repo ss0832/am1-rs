@@ -22,7 +22,7 @@ use am1_rs::ir::{dipole_derivatives, ir_spectrum};
 use am1_rs::math::Vec3;
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 const AU_DIPOLE_TO_DEBYE: f64 = 2.541_746_473;
 
 fn tight(charge: f64, multiplicity: usize, field: Option<Vec3>) -> Am1Options {
@@ -189,7 +189,7 @@ fn the_atomic_polar_tensor_matches_the_mixed_field_nuclear_derivative() {
     let mol = water();
     let apt = dipole_derivatives(&mol, &params, &tight(0.0, 1, None)).unwrap();
 
-    let h = 3.0e-4 * 27.21; // eV per (e·Bohr); see the note above on why this value
+    let h = 3.0e-4 * am1_rs::constants::AM1_EV; // eV per (e·Bohr); see the note above on why this value
     let mut worst = 0.0_f64;
     for alpha in 0..3 {
         let unit = match alpha {
@@ -320,4 +320,61 @@ fn a_linear_molecule_has_five_rigid_body_modes() {
     assert_eq!(spectrum.intensities_km_per_mol.len(), 4);
     // Every mode is a vibration now, so the filter returns all of them whatever the threshold.
     assert_eq!(spectrum.vibrational_bands(0.5).len(), 4);
+}
+
+/// The dipole of an ion is about its center of mass, so it does not depend on where the ion is.
+#[test]
+fn the_dipole_of_an_ion_moves_with_it() {
+    let params = Am1Parameters::standard().unwrap();
+    let methoxide = |shift: [f64; 3]| {
+        let atoms = [
+            (6, [0.0, 0.0, 0.0]),
+            (8, [0.0, 0.0, 1.38]),
+            (1, [1.03, 0.0, -0.38]),
+            (1, [-0.515, 0.892, -0.38]),
+            (1, [-0.515, -0.892, -0.38]),
+        ];
+        let place =
+            |x: [f64; 3]| Vec3::new(x[0] + shift[0], x[1] + shift[1], x[2] + shift[2]) * ANG;
+        let atom = |(z, x)| Atom {
+            z,
+            position: place(x),
+        };
+        Molecule::new(atoms.map(atom).to_vec()).with_charge(-1.0)
+    };
+    for shift in [[0.0; 3], [10.0, 0.0, 0.0], [-3.0, 7.0, 40.0]] {
+        let r = run_am1(&methoxide(shift), &params, &tight(-1.0, 1, None)).unwrap();
+        // MOPAC 23.2.6, whose atomic masses differ from ours in the fifth digit.
+        assert!(
+            (r.dipole_magnitude - 2.236).abs() < 1.0e-3,
+            "{shift:?}: {}",
+            r.dipole_magnitude
+        );
+        assert!((r.dipole_debye.z + 2.23586).abs() < 1.0e-3);
+    }
+}
+
+/// The intensity of a diatomic from its polar tensor `d` and the CODATA constants alone:
+/// `N_A e² d² / (12 ε₀ c² m)` with the reduced mass `m`.
+#[test]
+fn the_unit_of_an_intensity_is_km_per_mol() {
+    let params = Am1Parameters::standard().unwrap();
+    let hf = Molecule::from_xyz_str("2\n\nF 0 0 0\nH 0 0 0.826\n", 0.0).unwrap();
+    let r = ir_spectrum(&hf, &params, &tight(0.0, 1, None)).unwrap();
+    let d = r.dipole_derivatives[(2, 5)];
+    let [f, h] = [9, 1].map(|z| am1_rs::data_tables::atomic_mass(z).unwrap());
+    let (avogadro, e, epsilon, c, u): (f64, f64, f64, f64, f64) = (
+        6.022_140_76e23,
+        1.602_176_634e-19,
+        8.854_187_812_8e-12,
+        2.997_924_58e8,
+        1.660_539_066_60e-27,
+    );
+    let mass = f * h / (f + h) * u;
+    let expected = avogadro * (e * d).powi(2) / (12.0 * epsilon * c * c * mass) * 1.0e-3;
+    let found = *r.intensities_km_per_mol.last().unwrap();
+    assert!(
+        (found / expected - 1.0).abs() < 1.0e-5,
+        "{found} {expected}"
+    );
 }

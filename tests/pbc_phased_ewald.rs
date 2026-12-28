@@ -17,7 +17,7 @@ use am1_rs::pbc::ewald::{
     delta_gradient, delta_hessian, phased_delta, q_cartesian, EwaldSum, LongRangeKernel,
 };
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn cell() -> Lattice {
     Lattice::cubic(5.0 * ANG).unwrap()

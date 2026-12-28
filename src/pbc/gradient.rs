@@ -27,8 +27,7 @@
 //!
 //! with `Ω` the cell measure — volume in 3D, area in 2D, length in 1D. Every term in this
 //! model is a function of pair separations alone, which is what makes the pair virial the
-//! whole stress here; there is no reciprocal-space piece to add because there is no Ewald in
-//! this path yet.
+//! whole stress of the pair list. The lattice sums beyond it bring strain derivatives of their own.
 
 use crate::basis::Basis;
 use crate::dual::{Dual, Scalar};
@@ -87,6 +86,8 @@ pub fn pbc_gradient(
     options: &PbcOptions,
     scf: &PbcResult,
 ) -> Result<PbcGradient> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let cell = molecule
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("a periodic gradient needs a cell".into()))?;
@@ -316,65 +317,37 @@ pub fn pbc_gradient(
     // vanishes at a stationary point. See `crate::pbc::ewald::LongRangeMonopole::energy_gradient`.
     // The Klopman–Ohno tail is included exactly when the SCF included it: a gradient taken against
     // a different `Δ` than the density was converged with is a gradient of a different energy.
-    if let Some((monopole, ewald)) = crate::pbc::ewald::LongRangeMonopole::for_molecule_with(
-        molecule,
-        options
-            .klopman_ohno_tail
-            .then_some((params, options.realspace_cutoff)),
-        &neighbors,
-        options.ewald,
-    )? {
-        let mut charges = Vec::with_capacity(nat);
-        for (a, atom) in molecule.atoms.iter().enumerate() {
-            let mut population = 0.0;
-            let off = basis.atom_offset[a];
-            for k in 0..basis.atom_norb[a] {
-                population += p0[(off + k, off + k)];
-            }
-            charges.push(params.element(atom.z)?.core_charge - population);
-        }
-        let extra = crate::pbc::ewald::LongRangeMonopole::energy_gradient(
-            molecule, &neighbors, &ewald, &charges,
-        )?;
-        for (g, e) in gradient.iter_mut().zip(&extra) {
+    if let Some(monopole) =
+        crate::pbc::hessian::long_range_correction(molecule, params, &basis, &neighbors, options)?
+    {
+        let charges = crate::pbc::ewald::net_charges(molecule, &basis, params, p0)?;
+        for (g, e) in gradient
+            .iter_mut()
+            .zip(&monopole.energy_gradient(molecule, &charges))
+        {
             *g += *e;
         }
-        // No force term for the tail: it has no pair-separation dependence, which the gradient
-        // finite difference confirms rather than assumes.
-        let strain = crate::pbc::ewald::LongRangeMonopole::energy_strain(
-            molecule, &neighbors, &ewald, &charges,
-        )?;
-        // The tail's own strain, from its `1/V` scaling. Separate because the pair virial above
-        // has no term for a separation-independent contribution — see `klopman_ohno_strain`.
-        let tail_strain = monopole.klopman_ohno_strain(&charges);
+        let strain = monopole.energy_strain(molecule, &charges);
         for i in 0..3 {
             for j in 0..3 {
-                virial[i][j] += strain[i][j] + tail_strain[i][j];
+                virial[i][j] += strain[i][j];
+            }
+        }
+        if let Some(s) = &monopole.surface {
+            let moments = s.moments(p0);
+            for (g, e) in gradient.iter_mut().zip(&s.gradient(&moments)) {
+                *g += *e;
+            }
+            let strain = s.strain(&moments)?;
+            for i in 0..3 {
+                for j in 0..3 {
+                    virial[i][j] += strain[i][j];
+                }
             }
         }
     }
 
-    let measure = cell.measure();
-    let mut stress = Mat3::zero();
-    for alpha in 0..3 {
-        for beta in 0..3 {
-            let v = virial[alpha][beta] / measure;
-            match beta {
-                0 => stress.col[0] = set_component(stress.col[0], alpha, v),
-                1 => stress.col[1] = set_component(stress.col[1], alpha, v),
-                _ => stress.col[2] = set_component(stress.col[2], alpha, v),
-            }
-        }
-    }
-    // A non-periodic direction has no stress: there is no cell length to differentiate.
-    for axis in 0..3 {
-        if !cell.periodic[axis] {
-            for other in 0..3 {
-                stress.col[axis] = set_component(stress.col[axis], other, 0.0);
-                stress.col[other] = set_component(stress.col[other], axis, 0.0);
-            }
-        }
-    }
+    let stress = stress_from_virial(&cell, &virial);
 
     // The external field's force, `+Q_a F` on atom `a`.
     //
@@ -393,10 +366,7 @@ pub fn pbc_gradient(
         }
     }
 
-    let max_gradient = gradient
-        .iter()
-        .map(|g| g.x.abs().max(g.y.abs()).max(g.z.abs()))
-        .fold(0.0, f64::max);
+    let max_gradient = crate::optimizer::max_abs(gradient.iter().flat_map(|g| g.to_array()));
     let forces = gradient.iter().map(|g| *g * -1.0).collect();
 
     Ok(PbcGradient {
@@ -405,16 +375,6 @@ pub fn pbc_gradient(
         stress,
         max_gradient,
     })
-}
-
-#[inline]
-fn set_component(mut v: Vec3, index: usize, value: f64) -> Vec3 {
-    match index {
-        0 => v.x = value,
-        1 => v.y = value,
-        _ => v.z = value,
-    }
-    v
 }
 
 #[inline]
@@ -439,3 +399,27 @@ pub fn pbc_energy_and_gradient(
 
 /// Unused import guard: `Matrix` is referenced through the block types.
 const _: Option<&Matrix> = None;
+
+/// `σ = P V P / measure`, with `P` the projector onto the span of the periodic vectors.
+///
+/// Only strains within that span change the cell. Zeroing rows and columns by **lattice index**,
+/// as 0.2.3 did, is the same thing only for a slab in the xy plane or a chain along x.
+pub(crate) fn stress_from_virial(cell: &crate::lattice::Lattice, virial: &[[f64; 3]; 3]) -> Mat3 {
+    let p = cell.periodic_projector();
+    let scale = 1.0 / cell.measure();
+    let mut s = [[0.0; 3]; 3];
+    for (a, row) in s.iter_mut().enumerate() {
+        for (b, v) in row.iter_mut().enumerate() {
+            for c in 0..3 {
+                for d in 0..3 {
+                    *v += scale * p[a][c] * virial[c][d] * p[d][b];
+                }
+            }
+        }
+    }
+    Mat3::from_columns(
+        crate::math::Vec3::new(s[0][0], s[1][0], s[2][0]),
+        crate::math::Vec3::new(s[0][1], s[1][1], s[2][1]),
+        crate::math::Vec3::new(s[0][2], s[1][2], s[2][2]),
+    )
+}

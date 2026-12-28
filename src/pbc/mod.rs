@@ -37,6 +37,10 @@ pub mod kpoints;
 pub mod optimizer;
 pub mod phonon;
 pub mod scf;
+pub mod scf_loop;
+pub(crate) mod setup;
+pub(crate) mod surface;
+pub(crate) mod tail;
 
 pub use complex::{hermitian_eigen, CEigen, CMatrix};
 pub use dfpt::{
@@ -48,8 +52,8 @@ pub use ewald::{
     default_alpha, phased_delta, q_cartesian, EwaldSum, LongRangeKernel, LongRangeMonopole,
     PhasedDelta,
 };
-pub use ewald1d::{AxisConvention, Ewald1D};
-pub use ewald2d::{default_alpha_2d, Ewald2D, SheetConvention};
+pub use ewald1d::Ewald1D;
+pub use ewald2d::{default_alpha_2d, Ewald2D};
 pub use extent::{
     dielectric_tensor_with_extent, epsilon_from_polarizability, extent_axis_mixing,
     ExtentConvention,

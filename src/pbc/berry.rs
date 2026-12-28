@@ -82,6 +82,9 @@ pub struct BerryPolarization {
     pub quantum: [Vec3; 3],
     /// How many k points each string used.
     pub string_length: usize,
+    /// Set for a cell with a net charge, whose polarization depends on where the origin is: moving
+    /// every atom by `d` changes it by `Q d / Ω`.
+    pub charged_cell_warning: Option<String>,
 }
 
 impl BerryPolarization {
@@ -92,15 +95,15 @@ impl BerryPolarization {
     /// a finite displacement is common and gives an answer off by exactly one quantum.
     pub fn difference(&self, other: &Self) -> Vec3 {
         let mut delta = other.total - self.total;
-        // Reduce along each lattice vector in turn. The quanta are the lattice vectors scaled by
-        // `e/Ω`, so this is a lattice reduction of the difference.
-        for q in &self.quantum {
-            let n2 = q.norm2();
-            if n2 < 1.0e-30 {
-                continue;
+        // In lattice coordinates, which the projections on the quanta are not when those are not
+        // at right angles.
+        let quanta =
+            crate::math::Mat3::from_columns(self.quantum[0], self.quantum[1], self.quantum[2]);
+        if let Some(rows) = quanta.inverse_rows(0.0) {
+            let n = rows.map(|r| r.dot(delta).round());
+            for (q, n) in self.quantum.iter().zip(n) {
+                delta -= *q * n;
             }
-            let n = (delta.dot(*q) / n2).round();
-            delta -= *q * n;
         }
         delta
     }
@@ -120,14 +123,16 @@ pub fn berry_polarization(
     options: &PbcOptions,
     strings: usize,
 ) -> Result<BerryPolarization> {
+    let prepared = options.prepared(molecule)?;
+    let (molecule, options) = (&prepared.0, &prepared.1);
     let cell = molecule
         .cell
         .ok_or_else(|| Am1Error::InvalidInput("a Berry phase needs a periodic cell".into()))?;
     if !cell.is_fully_periodic() {
         return Err(Am1Error::InvalidInput(
             "the Berry-phase polarization is defined for a three-dimensional cell: the quantum is \
-             `e a/Ω` and Ω has to be a volume. A slab or a chain has a polarization along its \
-             periodic directions only, which this does not yet separate out."
+             `e a/Omega` and Omega has to be a volume. A slab or a chain has a polarization along its \
+             periodic directions only, which this does not separate out."
                 .into(),
         ));
     }
@@ -137,6 +142,13 @@ pub fn berry_polarization(
              nearest-neighbour overlaps and two points cannot resolve a winding"
                 .into(),
         ));
+    }
+    let across = options.kmesh.sizes().into_iter().max().unwrap_or(1);
+    if crate::pbc::kpoints::count([strings, across, 1], crate::pbc::kpoints::MOST_POINTS).is_none()
+    {
+        return Err(Am1Error::InvalidInput(format!(
+            "strings of {strings} k points are too many"
+        )));
     }
 
     let scf = run_pbc_scf(molecule, params, options)?;
@@ -177,64 +189,35 @@ pub fn berry_polarization(
         &basis,
         molecule,
         params,
-        crate::pbc::hessian::long_range_delta(molecule, params, &neighbors, options)?.as_ref(),
+        crate::pbc::hessian::long_range_correction(molecule, params, &basis, &neighbors, options)?
+            .as_ref(),
     )?;
 
+    crate::pbc::hessian::require_insulator(&fock, &basis, (molecule, params), options)?;
     // Electrons per cell, from the same expression the SCF uses.
-    let mut n_elec = -options.charge;
-    for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
-    }
-    let n_occ = (n_elec / 2.0).round() as usize;
-    if (n_elec / 2.0 - n_occ as f64).abs() > 1.0e-9 {
-        return Err(Am1Error::InvalidInput(format!(
-            "a Berry phase needs a filled manifold, and {n_elec} electrons per cell do not fill \
-             an integer number of doubly occupied bands"
-        )));
-    }
-    if n_occ == 0 {
-        return Err(Am1Error::InvalidInput(
-            "no occupied bands: there is no electronic polarization to compute".into(),
-        ));
-    }
+    let n_occ = occupied_bands(molecule, params, basis.nao, options)?;
 
-    // Transverse sampling: the requested mesh, used for the two directions orthogonal to the
-    // string. A string's own direction is resampled at `strings` points.
+    let shift = transverse_shift(options)?;
     let mesh = options.kmesh.sizes();
     let mut phase = [0.0_f64; 3];
+    let mut edges = BandEdges::default();
     for alpha in 0..3 {
         let (beta, gamma) = ((alpha + 1) % 3, (alpha + 2) % 3);
-        let (nb, ng) = (mesh[beta].max(1), mesh[gamma].max(1));
-        let mut total = 0.0;
+        let (nb, ng) = (mesh[beta], mesh[gamma]);
+        let mut strings_of_axis = Vec::with_capacity(nb * ng);
         for ib in 0..nb {
             for ig in 0..ng {
                 let mut base = [0.0_f64; 3];
-                base[beta] = ib as f64 / nb as f64;
-                base[gamma] = ig as f64 / ng as f64;
-                total += string_phase(
-                    &fock, molecule, &basis, params, &cell, alpha, base, strings, n_occ,
-                )?;
+                base[beta] = ib as f64 / nb as f64 + shift[beta];
+                base[gamma] = ig as f64 / ng as f64 + shift[gamma];
+                strings_of_axis.push(string_phase(
+                    &fock, molecule, &basis, params, &cell, alpha, base, strings, n_occ, &mut edges,
+                )?);
             }
         }
-        phase[alpha] = total / (nb * ng) as f64;
+        edges.require_gap()?;
+        phase[alpha] = average_phase(&strings_of_axis, [nb, ng])?;
     }
-
-    // `P_el = +(e/Ω) Σ_α φ_α a_α`, with `φ` in turns and the factor 2 for the spin pair.
-    //
-    // # Where the sign comes from
-    //
-    // Fixed by the one case that can be worked out by hand rather than looked up, since sign
-    // conventions for the Berry phase differ between sources. Take a single electron whose only
-    // orbital sits at `τ`: then `c = 1` at every `k`, every link contributes `S = e^{−ib·τ}`, and
-    // the product over the `J` links of the string is `e^{−iB·τ}` with `B = Jb` the full
-    // reciprocal vector. So `φ = −B·τ/2π = −τ_α/a_α` in turns.
-    //
-    // That electron is a charge `−1` at `τ`, so its polarization is `−τ/Ω`. Matching:
-    // `C·a_α·(−τ_α/a_α) = −τ_α/Ω` gives `C = +1/Ω`.
-    //
-    // The first draft had this negative, and the acoustic sum rule found it immediately: the Born
-    // charges summed to `+2 n_elec` instead of zero, the electronic term carrying the same sign as
-    // the ionic one instead of cancelling it.
     let volume = cell.volume();
     let mut electronic = Vec3::zero();
     for alpha in 0..3 {
@@ -258,6 +241,7 @@ pub fn berry_polarization(
         phase,
         quantum,
         string_length: strings,
+        charged_cell_warning: origin_warning(&scf.charges),
     })
 }
 
@@ -434,11 +418,12 @@ fn string_phase(
     base: [f64; 3],
     strings: usize,
     n_occ: usize,
+    edges: &mut BandEdges,
 ) -> Result<f64> {
     let nao = basis.nao;
-    // Occupied coefficients at each point of the string.
-    let mut occupied: Vec<CMatrix> = Vec::with_capacity(strings);
-    for j in 0..strings {
+    // The bands at the `j`-th point of the string.
+    let mut occupied = |j: usize| -> Result<CMatrix> {
+        crate::interrupt::check()?;
         let mut frac = base;
         frac[alpha] = j as f64 / strings as f64;
         let k = KPoint {
@@ -446,27 +431,41 @@ fn string_phase(
             weight: 1.0,
         };
         let eig = hermitian_eigen(&fock.bloch_sum(&k))?;
+        edges.include(&eig.values, n_occ);
         // `hermitian_eigen` returns ascending eigenvalues, so the lowest `n_occ` are the filled
         // ones — which is the aufbau filling a gapped, closed-shell cell has by construction.
-        occupied.push(CMatrix {
+        Ok(CMatrix {
             n: nao,
             re: eig.vectors_re,
             im: eig.vectors_im,
-        });
-    }
+        })
+    };
 
     // `b` is the step between neighbouring points of the string.
     let b = cell.reciprocal_vectors_2pi()[alpha] / strings as f64;
     let link = LinkOperator::new(molecule, basis, params, b)?;
 
+    let first = occupied(0)?;
+    let mut here = None;
     let mut product = [1.0_f64, 0.0];
     for j in 0..strings {
-        let next = (j + 1) % strings;
+        let next = match j + 1 < strings {
+            true => Some(occupied(j + 1)?),
+            false => None,
+        };
         // On the wrap-around link the two points are the same state in different gauges, and `Λ`
         // is exactly the gauge transformation that relates them — so the link needs no special
         // case, only the full reciprocal vector's worth of phase.
-        let (mut s_re, mut s_im) = link.sandwich(&occupied[j], &occupied[next], n_occ);
+        let (mut s_re, mut s_im) = link.sandwich(
+            here.as_ref().unwrap_or(&first),
+            next.as_ref().unwrap_or(&first),
+            n_occ,
+        );
+        here = next;
         let det = complex_determinant(&mut s_re, &mut s_im, n_occ);
+        if det[0].hypot(det[1]) < 1.0e-12 {
+            return Err(Am1Error::InvalidInput(SINGULAR_LINK.into()));
+        }
         product = [
             product[0] * det[0] - product[1] * det[1],
             product[0] * det[1] + product[1] * det[0],
@@ -482,10 +481,145 @@ fn string_phase(
     // `atan2` in units of 2π.
     Ok(product[1].atan2(product[0]) / std::f64::consts::TAU)
 }
+
+pub(crate) const SINGULAR_LINK: &str =
+    "a Berry-phase link overlap is singular: the occupied manifolds at neighbouring k points have \
+     become orthogonal. Use a denser mesh along the string";
+
+/// Doubly occupied bands of a cell a Berry phase can be taken of.
+pub(crate) fn occupied_bands(
+    molecule: &Molecule,
+    params: &Am1Parameters,
+    nao: usize,
+    options: &PbcOptions,
+) -> Result<usize> {
+    let count =
+        crate::scf::count_electrons(molecule, params, nao, options.charge, options.multiplicity)?;
+    if count.n_alpha != count.n_beta {
+        return Err(Am1Error::InvalidInput(format!(
+            "a Berry phase needs a filled manifold, and multiplicity {} leaves {} electrons \
+             unpaired",
+            count.multiplicity,
+            count.n_alpha - count.n_beta
+        )));
+    }
+    if count.n_alpha == 0 {
+        return Err(Am1Error::InvalidInput(
+            "no occupied bands: there is no electronic polarization to compute".into(),
+        ));
+    }
+    Ok(count.n_alpha)
+}
+
+/// The offset of a shifted mesh. An explicit list of k points is refused: the strings are laid
+/// over a regular transverse mesh, and there is none in a list.
+fn transverse_shift(options: &PbcOptions) -> Result<[f64; 3]> {
+    use crate::pbc::kpoints::KMesh;
+    if options.kpoints.is_some() {
+        return Err(Am1Error::InvalidInput(
+            "the Berry-phase strings are laid over a regular mesh: give `kmesh`, not an explicit \
+             list of k points"
+                .into(),
+        ));
+    }
+    Ok(match options.kmesh {
+        KMesh::MonkhorstPackShifted(n) => n.map(|n| (1.0 - n as f64) / (2.0 * n as f64)),
+        _ => [0.0; 3],
+    })
+}
+
+/// The warning that goes with the polarization of a charged cell.
+pub(crate) fn origin_warning(charges: &[f64]) -> Option<String> {
+    let q: f64 = charges.iter().sum();
+    (q.abs() > 1.0e-6).then(|| {
+        format!(
+            "the cell has a net charge of {q:.3}: its polarization depends on the origin, and \
+             moving every atom by d changes it by Q d / volume"
+        )
+    })
+}
+
+/// Highest occupied and lowest empty energy over the k points visited.
+pub(crate) struct BandEdges {
+    top: f64,
+    bottom: f64,
+}
+
+impl Default for BandEdges {
+    fn default() -> Self {
+        Self {
+            top: f64::NEG_INFINITY,
+            bottom: f64::INFINITY,
+        }
+    }
+}
+
+impl BandEdges {
+    pub(crate) fn include(&mut self, energies: &[f64], n_occ: usize) {
+        self.top = self.top.max(energies[n_occ - 1]);
+        if let Some(&e) = energies.get(n_occ) {
+            self.bottom = self.bottom.min(e);
+        }
+    }
+
+    /// A Berry phase is that of a filled manifold; in a metal there is none, though the product
+    /// of overlaps still has an argument.
+    pub(crate) fn require_gap(&self) -> Result<()> {
+        if self.bottom - self.top > 1.0e-3 {
+            return Ok(());
+        }
+        Err(Am1Error::InvalidInput(format!(
+            "this cell is a metal at this sampling: the highest occupied band reaches {:.4} eV and \
+             the lowest empty one comes down to {:.4} eV. It has no polarization",
+            self.top, self.bottom
+        )))
+    }
+}
+
+/// The value of `turns` closest to `reference` that differs from it by a whole number.
+pub(crate) fn nearest_branch(turns: f64, reference: f64) -> f64 {
+    turns - (turns - reference).round()
+}
+
+/// Mean of the strings' phases (in turns) over their `n[0] × n[1]` transverse mesh, in
+/// `(−1/2, 1/2]`.
+///
+/// Each phase is known up to a whole turn. It is a continuous function of the transverse k, so
+/// every string is put on the branch of a neighbour; averaging the raw arguments instead is wrong
+/// by a fraction of a quantum as soon as they fall on both sides of ±1/2, as they do in every
+/// crystal with a centre of inversion.
+///
+/// Neighbours half a turn apart are on no branch in particular, and that is an error: the mesh does
+/// not resolve the phase, or the bands cross somewhere between the points.
+pub(crate) fn average_phase(turns: &[f64], n: [usize; 2]) -> Result<f64> {
+    let mut unwrapped = turns.to_vec();
+    for i in 0..n[0] {
+        for j in 0..n[1] {
+            let here = i * n[1] + j;
+            let before = match (i, j) {
+                (0, 0) => continue,
+                (_, 0) => here - n[1],
+                _ => here - 1,
+            };
+            unwrapped[here] = nearest_branch(turns[here], unwrapped[before]);
+            if (unwrapped[here] - unwrapped[before]).abs() > 0.45 {
+                return Err(Am1Error::InvalidInput(
+                    "the Berry phase changes by half a turn between neighbouring strings: the \
+                     k-point mesh across the string is too coarse for this cell, or its bands \
+                     cross and it has no polarization"
+                        .into(),
+                ));
+            }
+        }
+    }
+    let mean = unwrapped.iter().sum::<f64>() / unwrapped.len().max(1) as f64;
+    // Rounding does not get to choose between −1/2 and 1/2.
+    Ok(mean - (mean - 1.0e-9).round())
+}
+
 /// Determinant of a complex matrix by Gaussian elimination with partial pivoting.
 ///
-/// Operates in place on the row-major `(re, im)` pair. Small — `n_occ` is the number of filled
-/// bands — so an elimination is the right tool and there is no reason to reach for a factorization.
+/// Operates in place on the row-major `(re, im)` pair.
 pub(crate) fn complex_determinant(re: &mut [f64], im: &mut [f64], n: usize) -> [f64; 2] {
     let mut det = [1.0_f64, 0.0];
     for col in 0..n {
@@ -530,6 +664,59 @@ pub(crate) fn complex_determinant(re: &mut [f64], im: &mut [f64], n: usize) -> [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_are_averaged_on_one_branch() {
+        // Phases 0.49, 0.51, 0.47, 0.53 as `atan2` reports them.
+        let mean = average_phase(&[0.49, -0.49, 0.47, -0.47], [2, 2]).unwrap();
+        assert!((mean - 0.5).abs() < 1.0e-12, "{mean}");
+        // A phase that winds past the cut along the mesh.
+        let raw: Vec<f64> = (0..24)
+            .map(|i| 0.4 + 0.3 * f64::sin(i as f64 / 24.0 * std::f64::consts::TAU))
+            .map(|x| x - x.round())
+            .collect();
+        assert!((average_phase(&raw, [1, 24]).unwrap() - 0.4).abs() < 1.0e-12);
+        assert!(average_phase(&[0.0, 0.5], [1, 2]).is_err());
+        for noise in [-1.0e-14, 0.0, 1.0e-14] {
+            assert!((average_phase(&[0.5 + noise], [1, 1]).unwrap() - 0.5).abs() < 1.0e-12);
+            assert!((average_phase(&[-0.5 + noise], [1, 1]).unwrap() - 0.5).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn a_difference_is_reduced_in_lattice_coordinates() {
+        let h = 3.0_f64.sqrt() / 2.0;
+        let cells = [
+            [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.5, h, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            [
+                Vec3::new(0.0, 0.5, 0.5),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(0.5, 0.5, 0.0),
+            ],
+        ];
+        for quantum in cells {
+            let at = |total| BerryPolarization {
+                electronic: total,
+                ionic: Vec3::zero(),
+                total,
+                phase: [0.0; 3],
+                quantum,
+                string_length: 8,
+                charged_cell_warning: None,
+            };
+            let small = Vec3::new(0.01, -0.02, 0.015);
+            for n in 0..125 {
+                let c = [n % 5, n / 5 % 5, n / 25].map(|v| v as f64 - 2.0);
+                let whole = quantum[0] * c[0] + quantum[1] * c[1] + quantum[2] * c[2];
+                let d = at(Vec3::zero()).difference(&at(small + whole));
+                assert!((d - small).norm() < 1.0e-12, "{c:?}: {d:?}");
+            }
+        }
+    }
     use crate::pbc::complex::CMatrix;
 
     /// Water: an atom with a `p` shell (so a nonzero on-site moment) and two without.

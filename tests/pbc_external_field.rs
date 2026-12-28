@@ -29,7 +29,7 @@ use am1_rs::pbc::{pbc_energy_and_gradient, run_pbc_scf, KMesh, PbcOptions};
 use am1_rs::scf::{run_am1, Am1Options};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water_atoms() -> Vec<Atom> {
     [
@@ -98,11 +98,11 @@ fn a_field_along_a_periodic_direction_is_refused_by_name() {
         .to_string();
     eprintln!("    {err}");
     assert!(
-        err.contains("along a periodic direction"),
+        err.contains("periodic direction"),
         "the error should say which direction is the problem: {err}"
     );
     assert!(
-        err.contains("0.0020"),
+        err.contains("0.0038, 0.0000, 0.0000) V/angstrom"),
         "the error should name the offending component: {err}"
     );
 }
@@ -117,7 +117,7 @@ fn a_mixed_field_is_refused_for_its_periodic_part() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("along a periodic direction"),
+        err.contains("periodic direction"),
         "a field with a periodic component must be refused: {err}"
     );
 }
@@ -185,11 +185,16 @@ fn a_transverse_field_lowers_the_energy_and_polarizes_the_cell() {
 fn the_field_force_matches_a_finite_difference() {
     let params = Am1Parameters::standard().unwrap();
     let cell = water_chain(2, 3.2);
-    let o = options(Some(Vec3::new(0.0, 0.003, 0.0)));
+    // Far enough that a pair crossing the edge of the pair list moves the energy by nothing the
+    // difference below can see: what is dropped there falls as the cube of the distance.
+    let o = PbcOptions {
+        realspace_cutoff: 90.0,
+        ..options(Some(Vec3::new(0.0, 0.003, 0.0)))
+    };
 
     let (_, g) = pbc_energy_and_gradient(&cell, &params, &o).unwrap();
 
-    let h = 1.0e-4;
+    let h = 1.0e-3;
     let mut worst = 0.0_f64;
     let mut scale = 0.0_f64;
     for atom in 0..cell.atoms.len() {

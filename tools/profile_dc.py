@@ -67,7 +67,7 @@ def run(path: Path, mode: str) -> tuple[float, dict[str, float]]:
 
     start = time.perf_counter()
     proc = subprocess.run(
-        [str(exe), mode, str(path)],
+        [str(exe), mode, str(path), "--dc"],
         env=env,
         capture_output=True,
         text=True,

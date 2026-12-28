@@ -40,6 +40,8 @@
 
 pub mod basis;
 pub mod bcc;
+mod bond_orders;
+pub mod cli;
 pub mod constants;
 pub mod data_tables;
 pub mod dipole;
@@ -55,6 +57,7 @@ pub mod gto;
 pub mod hamiltonian;
 pub mod hessian;
 pub mod integrals;
+pub mod interrupt;
 pub mod ir;
 pub mod lattice;
 pub mod linalg;
@@ -67,8 +70,12 @@ pub mod overlap;
 pub mod overlap_numeric;
 pub mod params;
 pub mod pbc;
+#[cfg(kani)]
+mod proofs;
 pub mod repulsion;
 pub mod scf;
+mod scf_engine;
+mod scramble;
 pub mod system;
 pub mod timing;
 pub mod topology;
@@ -83,14 +90,17 @@ pub use dipole::{
 pub mod python;
 
 pub use divide_conquer::{
-    build_subsystems, divide_conquer_gradient, divide_conquer_stress, partition_atoms,
-    partition_weight_sum, run_divide_conquer, DcOptions, DcResult, Subsystem,
+    build_subsystems, divide_conquer_gradient, divide_conquer_stress, optimize_divide_conquer,
+    partition_atoms, partition_weight_sum, run_divide_conquer, DcOptResult, DcOptStep, DcOptions,
+    DcResult, Subsystem,
 };
 pub use error::{Am1Error, Result};
 pub use fermi::{fill, Filling, Level, Occupations};
+#[allow(deprecated)]
+pub use gradient::analytic_gradient;
 pub use gradient::{
-    analytic_gradient, closed_form_gradient, electronic_gradient_fixed_density,
-    energy_at_fixed_density, fixed_density_gradient, numerical_gradient, GradientResult,
+    closed_form_gradient, electronic_gradient_fixed_density, energy_at_fixed_density,
+    fixed_density_gradient, numerical_gradient, GradientResult,
 };
 pub use hamiltonian::CoreBuildOptions;
 pub use hessian::{

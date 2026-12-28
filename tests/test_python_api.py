@@ -19,8 +19,9 @@ am1_rs = pytest.importorskip("am1_rs")
 # Rust src/data_tables.rs MASS and src/hessian.rs conversion constant.
 MASS = {1: 1.0079, 6: 12.011, 8: 15.9994}
 SQRT_EV_PER_ANG2_AMU_TO_CM = 521.4709
-AM1_EV = 27.21
-AM1_A0 = 0.529167
+# The CODATA 2018 values of MOPAC 23.
+AM1_EV = 27.211386245988
+AM1_A0 = 0.529177210903
 
 WATER_Z = [8, 1, 1]
 WATER_XYZ = [[0.0, 0.0, 0.0], [0.9584, 0.0, 0.0], [-0.24, 0.9278, 0.0]]
@@ -212,3 +213,11 @@ def test_ase_reference_change_invalidates_cache():
     atoms.info["reference"] = "uhf"
     atoms.get_potential_energy()
     assert atoms.calc._last_state[2] == "uhf"    # recomputed with the new reference
+
+
+def test_the_unit_constants_are_those_of_mopac():
+    c = am1_rs.constants()
+    assert c["hartree_to_ev"] == AM1_EV
+    assert c["bohr_to_angstrom"] == AM1_A0
+    assert c["ev_to_kcal"] == pytest.approx(23.060547830619026, rel=1e-12)
+    assert c["ev_to_hartree"] * c["hartree_to_ev"] == pytest.approx(1.0, rel=1e-15)

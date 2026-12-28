@@ -259,6 +259,12 @@ fn the_embedded_data_files_carry_their_provenance() {
 /// sentence describing it has to be weakened too, in the same commit.
 #[test]
 fn the_documented_ci_check_is_the_one_that_runs() {
+    // A source archive or a published crate carries no CI configuration, so there is nothing for
+    // the prose to disagree with. A `.github` without this workflow is still a failure.
+    if !root().join(".github").exists() {
+        eprintln!("no .github directory in this tree; nothing to compare");
+        return;
+    }
     let ci = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
     assert!(
         ci.contains("THIRD_PARTY_NOTICES.md") && ci.contains("LICENSE"),
@@ -297,19 +303,19 @@ fn every_direct_dependency_appears_in_the_dependency_licences() {
     );
 
     let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
-    let start = manifest
-        .find("\n[dependencies]")
-        .expect("Cargo.toml must have [dependencies]");
-    let block = &manifest[start + 1..];
-    let end = block[1..].find("\n[").map_or(block.len(), |i| i + 1);
+    // Written as one table here, and as a table each in the manifest `cargo package` makes of it.
     let mut names = Vec::new();
-    for line in block[..end].lines().skip(1) {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((name, _)) = line.split_once('=') {
-            names.push(name.trim().to_string());
+    let mut inside = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == "[dependencies]";
+            if let Some(name) = line.strip_prefix("[dependencies.") {
+                names.push(name.trim_end_matches(']').to_string());
+            }
+        } else if inside && !line.starts_with('#') {
+            if let Some((name, _)) = line.split_once('=') {
+                names.push(name.trim().to_string());
+            }
         }
     }
     assert!(

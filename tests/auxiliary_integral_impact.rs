@@ -16,39 +16,42 @@
 //!
 //! Recording that explicitly is the point. A future change to the auxiliary integrals that
 //! *does* move one of these numbers has to say so.
+//!
+//! In 1.0.0 they moved by up to 0.024 kcal/mol with the change to MOPAC's current physical
+//! constants, and the recorded values are now MOPAC 23.2.6's own for these geometries.
 
 use am1_rs::{run_am1, Am1Options, Am1Parameters, Molecule};
 
-/// `(name, xyz, ΔHf in kcal/mol after the rewrite)`.
+/// `(name, xyz, ΔHf in kcal/mol from MOPAC 23.2.6)`.
 const CASES: &[(&str, &str, f64)] = &[
     (
         "HCN (C≡N)",
         "3\n\nH 0.0000 0.0 0.0\nC 1.0655 0.0 0.0\nN 2.2261 0.0 0.0\n",
-        31.0125,
+        30.9952,
     ),
     (
         "CH3NH2 (C–N)",
         "7\n\nC -0.7000 0.0000 0.0000\nN 0.7000 0.0000 0.0000\nH -1.0800 1.0180 0.0000\n\
          H -1.0800 -0.5090 0.8815\nH -1.0800 -0.5090 -0.8815\nH 1.0400 -0.4680 0.8300\n\
          H 1.0400 -0.4680 -0.8300\n",
-        -2.4802,
+        -2.5030,
     ),
     (
         "CH3OH (C–O)",
         "6\n\nC -0.7000 0.0000 0.0000\nO 0.7000 0.0000 0.0000\nH -1.0800 1.0180 0.0000\n\
          H -1.0800 -0.5090 0.8815\nH -1.0800 -0.5090 -0.8815\nH 0.9800 -0.8900 0.2000\n",
-        -54.7464,
+        -54.7704,
     ),
     (
         "CH3Cl (C–Cl)",
         "5\n\nC 0.0000 0.0000 0.0000\nCl 1.7810 0.0000 0.0000\nH -0.3600 1.0270 0.0000\n\
          H -0.3600 -0.5135 0.8894\nH -0.3600 -0.5135 -0.8894\n",
-        -17.5923,
+        -17.6097,
     ),
     (
         "H2O (control, x well past the switch)",
         "3\n\nO 0.0000 0.0000 0.0\nH 0.9614 0.0000 0.0\nH -0.2246 0.9348 0.0\n",
-        -59.2408,
+        -59.2507,
     ),
 ];
 

@@ -9,60 +9,25 @@ solver for large systems — with Rust, Python-native and ASE front ends.
 AM1 is a genuine NDDO self-consistent-field method (Roothaan–Hall over a density matrix
 with the Dewar–Sabelli–Klopman semiempirical two-electron integrals).
 
+> **Feature-complete.** am1-rs is feature-complete as of 1.0.0. No further features will be added.
+
 ## Scope
 
-[`docs/scope.md`](docs/scope.md) is the canonical matrix, including the known gaps. Summary:
-
-| Capability | Status |
+| | |
 |---|---|
-| **AM1** (21 elements) and **RM1** (10 elements) | ✅ same code path, `method="am1"\|"rm1"` |
-| RHF/UHF NDDO SCF with **SAD** guess + **A-DIIS→CDIIS** convergence acceleration | ✅ |
-| Mulliken charges, dipole, HOMO/LUMO | ✅ |
-| Nuclear gradient — closed-form (dual-number AD), **RHF & UHF, all elements** | ✅ matches a full-SCF finite difference to 1e-9–1e-7 eV/Bohr, checked for all 21 elements |
-| L-BFGS geometry optimization | ✅ molecules; and **under a cell since 0.2.3**, on the k-point forces and — with `relax_cell` — the analytic stress, at an optional target pressure |
-| Analytic Hessian (CPHF/UCPHF) + harmonic frequencies, **RHF & UHF, all elements** | ✅ the Hessian is the raw Cartesian matrix; frequencies come from it with the rigid-body subspace **projected out** since 0.2.3, so `3N − 6` (or `3N − 5`, or `3N − 3`) modes come back and none of them is a translation |
-| Open-shell **UHF** (radicals, odd-electron ions, `multiplicity > 1`) | ✅ |
-| **Periodic boundary conditions** — 1D / 2D / 3D, Γ and k-points, RHF & UHF | ✅ energy, analytic forces, analytic stress |
-| **Divide-and-conquer** — molecular **and periodic**, RHF & UHF, non-neutral | ✅ linear-scaling diagonalization; reachable from Rust, Python and ASE |
-| AM1-BCC partial charges + mol2 export | ✅ exact `BCCPARM.DAT` values; ring perception, Hückel aromaticity, delocalized groups; warns on what it cannot type |
-| Rust API, Python-native API, ASE `Calculator` | ✅ |
-| Ewald summation, 1D / 2D (Parry) / 3D, monopole channel | ✅ |
-| **DFPT at arbitrary q**, arbitrary k | ✅ arbitrary mesh or explicit k-list; DIIS-accelerated |
-| Periodic Γ **and k-point** analytic Hessian; phonons `Φ(T)→D(q)` | ✅ since 0.2.3 the supercell blocks are filed under their **minimum image** and `Φ(T) = Φ(−T)ᵀ` is imposed alongside the acoustic sum rule, which is what makes the interpolated bands right and the three acoustic modes exactly zero. Validated against measured dispersions: polyethylene 1.5–5.3 %, graphene +11 to +22 % |
-| Born charges `Z*`, dielectric tensor `ε_∞`, **LO–TO splitting** | ✅ Born charges in every dimensionality. `ε_∞` as a **constant** is 3D — below three the dielectric response is a *function* of `q` and tends to 1, which `dielectric_function` gives (that is physics, not a gap). LO–TO likewise: only 3D is discontinuous at Γ, so below three there is nothing to add and it is measured rather than argued. All reachable from Rust, Python and ASE |
-| Divide-and-conquer under PBC, with **analytic stress** | ✅ |
-| **External electric field** — energy, analytic gradient, analytic Hessian | ✅ molecules; and under a cell since 0.2.2 when the field is **orthogonal to every lattice vector** (normal to a slab, transverse to a chain). A component *along* a periodic direction is refused by name: `F·R` is unbounded there |
-| **Infrared spectra** — atomic polar tensor (raw 3 × 3N) and km/mol intensities | ✅ |
-| **Wavefunction output** — orbital energies/coefficients (both spins), Molden | ✅ `[GTO]` by default since 0.2.3 (a run-time-fitted Gaussian expansion, overlap > 0.99999 with the Slater shell it replaces), with `S^{−1/2}C` so the coefficients belong to the functions the file lists. `[STO]` is exact for this basis and kept behind `--molden-basis sto`, because almost no viewer reads that section |
-| **First-order orbital response** `U^j_{ai}` from the CPHF | ✅ lazy; never runs from an energy call |
-| Long-range monopole term **inside the DFPT response** | ✅ 3D cells, every `q`, via a phased Ewald sum: independent of the real-space cutoff to 2e-16 at `q = ¼`, against 1e-1 for the truncated sum alone. `D(q)` is then the *full* dynamical matrix — do not also apply `frequencies_with_lo_to`. 1D/2D have no such term and say so |
-| **Berry-phase polarization** (King-Smith–Vanderbilt) | ✅ since 0.2.2 — modulo the polarization quantum, exactly translation-invariant, and `Ω ∂P/∂τ` reproduces the CPHF Born charges to 7.5e-13 e where the two formalisms are comparable. 3D |
-| **Finite electric field along a periodic direction** | ✅ since 0.2.2 — the Berry-phase electric enthalpy `E − Ω 𝓔·P`, not `F·R`. `α = Ω ∂P/∂𝓔` matches the CPHF polarizability to 0.03–0.47 % where the two compute the same object, converging as `O(1/J²)` |
-| **Open-shell (UHF) k-point response** — Hessian, Born charges | ✅ since 0.2.2 — two coupled spin channels. Forcing UHF on a closed shell reproduces the restricted force constants to 8.9e-16 eV/Bohr² |
-| `ε_∞` for a chain or a slab | ✅ since 0.2.2 — `dielectric_with_extent`, with the thickness (slab) or cross-section (wire) a **required argument**, and the depolarization factor of the assumed body carried with it. What does not depend on that choice is reported alongside |
-| **Periodic SCF convergence** | ✅ since 0.2.2 — Pulay mixing (140 → 22 iterations), a degenerate-level fix in the complex eigensolver (a methane slab could not converge at all before), and the energy evaluated where the functional is stationary. **Since 0.2.3 a fallback pipeline**: the controller reads the residual trace and answers a growing or oscillating one with Kerker preconditioning, a stalled one (ratio > 0.99) with a raised electronic temperature that is then **annealed back**, since smearing moves the fixed point and `converged` must mean converged at the smearing you asked for. `PbcResult::fallback` reports what it did |
-| **Phonon eigenvectors** | ✅ since 0.2.3 — `eigenvectors=True` / `ForceConstants::modes`, in two conventions: `polarization` (orthonormal `e(q)`, for sums over modes) and `displacements` (`e_a/√m_a`, for moving a structure along a mode). Through 0.2.2 a mode could not be followed from a phonon result at all |
-| **Divide-and-conquer geometry optimization**, and a CLI switch | ✅ since 0.2.3 — `--dc` on `energy`, `gradient` and `optimize`; L-BFGS on the DC gradient, so a structure too large for one full SCF can be relaxed and not only measured |
-| SAM1 | ⛔ a different integral engine, not a reparameterization |
+| Methods | **AM1** (21 elements) and **RM1** (10 elements) |
+| Molecules | RHF and UHF, ground-state search, analytic gradients and Hessians, frequencies, infrared spectra, optimization, electric fields, Molden output, **AM1-BCC** charges |
+| Periodic systems | chains, slabs and crystals at Γ or on a k mesh; forces, stress, cell relaxation, phonons (supercell and DFPT), Born charges, `ε_∞`, LO–TO, Berry-phase polarization, finite fields |
+| Large systems | divide-and-conquer SCF, gradient, stress and optimization, with a diagonalization linear in the number of atoms |
+| Interfaces | Rust, Python, ASE `Calculator`, command line |
 
+[`docs/scope.md`](docs/scope.md) is the full matrix, with what is partial or missing.
 
-The **formulas themselves** are checked piece by piece in `tests/theory_components.rs`, because
-an end-to-end identity says a chain is wrong without saying which link. The long-range form of
-`(ss|ss)` *recovers* the Klopman–Ohno parameter — 1.9946 Bohr against the table's 1.994724 — and
-each multipole channel's decay exponent is measured against the order its expansion demands
-(`R^-0.998`, `R^-1.996`, `R^-2.997`). Alongside those: permutation symmetries, rotation
-covariance of the whole pair block, overlap parity, `P² = 2P`, `[F,P] = 0` at convergence, and
-`E = ½Tr[P(H+F)]`. See `tests/`.
-
-**The ΔHf offset.** The AM1 heat of formation of water comes out **−59.22 kcal/mol** against
-MOPAC's −59.24. The 0.03 kcal/mol difference is the deliberate choice of MOPAC7 model constants,
-not a model error — AM1 and RM1 show the identical offset, which is what identifies it.
-
-**Corrected in 0.2.1.** 0.2.0 applied the three-dimensional `ε_∞ = 1 + 4πα/Ω` and LO–TO formulas
-to 1D chains, where `Ω` was silently a *length*. The "127 cm⁻¹ splitting on a polar chain" it
-reported was an artifact; a genuinely 1D-periodic chain has no LO–TO splitting as `q → 0`. Both
-now require a fully periodic cell. See [`docs/pbc.md`](docs/pbc.md).
-
+**Accuracy.** The reference is MOPAC 23.2.6. In the same SCF state, heats of formation agree to
+0.002 kcal/mol; water at the geometry of `examples/water.xyz` is −59.226 kcal/mol in both. For
+radicals, triplets and small gaps the two programs do not always end in the same state, and MOPAC's
+molecular-mechanics correction for peptide bonds is not implemented.
+[`docs/methods.md`](docs/methods.md#agreement-with-mopac) has the comparison, mismatches included.
 
 ## Build
 
@@ -78,14 +43,12 @@ Python extension (`--features python`).
 
 ## Units
 
-The semiempirical block is computed in **eV with distances in Bohr**, using MOPAC7's model
-constants (`ev = 27.21`, `a0 = 0.529167 Å`) so published AM1 numbers reproduce. At the API
-boundary:
+The semiempirical block is computed in **eV with distances in Bohr**, using the CODATA 2018 constants
+that MOPAC uses. At the API boundary:
 
-- **Rust-native and Python-native APIs** return **atomic units (Hartree, Bohr)** for the
-  molecular entry points.
-- `pbc_point` and `divide_conquer` return **eV / Å** directly, because their consumer is ASE and
-  converting a stress tensor twice is an easy way to be wrong.
+- The **Rust API** is eV and Bohr.
+- The **Python API** takes positions in Å and returns **Hartree and Bohr** from the molecular
+  functions, and **eV and Å** from `pbc_point`, `pbc_optimize` and `divide_conquer`.
 - The **ASE `Calculator`** returns **eV / Å / eV Å⁻³** throughout.
 - Heat of formation is additionally reported in **kcal/mol**.
 
@@ -106,53 +69,48 @@ that name the corresponding PySEQM source for each ported piece.
 
 ## CLI
 
+`pip install am1-rs-python` puts the command line on `PATH` as **`am1-rs`** (`python -m am1_rs` works
+too); `cargo build` makes the same program as `am1_rs_cli`.
+
 ```
-am1_rs_cli energy    examples/water.xyz            # ΔHf, charges, dipole, HOMO/LUMO
-am1_rs_cli gradient  examples/methane.xyz          # energy + gradient (Hartree/Bohr)
-am1_rs_cli optimize  examples/water.xyz --opt-output opt.xyz
-am1_rs_cli frequencies opt.xyz                             # 3N−6 vibrations (cm^-1)
-am1_rs_cli orbitals  opt.xyz --orbital-coefficients        # energies, occupations, MO matrix
-am1_rs_cli molden    opt.xyz --molden-output opt.molden    # wavefunction for a viewer
-am1_rs_cli charges   examples/ethanol.xyz --mol2-output ethanol.mol2   # AM1-BCC
-am1_rs_cli charges   examples/ethanol.xyz --mulliken                   # raw AM1 charges
+am1-rs energy      examples/water.xyz              # ΔHf, charges, dipole, HOMO/LUMO
+am1-rs gradient    examples/methane.xyz            # energy + gradient (Hartree/Bohr)
+am1-rs optimize    examples/water.xyz --opt-output opt.xyz
+am1-rs frequencies opt.xyz                         # 3N−6 vibrations (cm^-1)
+am1-rs ir          opt.xyz                         # frequencies and intensities
+am1-rs orbitals    opt.xyz --orbital-coefficients  # energies, occupations, MO matrix
+am1-rs molden      opt.xyz --molden-output opt.molden
+am1-rs charges     examples/ethanol.xyz --mol2-output ethanol.mol2   # AM1-BCC
+am1-rs charges     examples/ethanol.xyz --mulliken                   # raw AM1 charges
 ```
 
-Options: `--method am1|rm1`, `--charge Q`, `--multiplicity M` (`M > 1` requires UHF),
-`--reference auto|rhf|uhf` (or the `--rhf` / `--uhf` shortcuts — `--uhf` runs a singlet
-unrestricted), `--field FX FY FZ`, `--opt-output`, `--mol2-output`, `--molden-output`,
-`--molden-basis gto|sto`, `--orbital-coefficients`.
+`am1-rs --help` lists every option with the modes it belongs to. An option that the mode or the
+structure would not use is refused, not ignored. The exit status is 0 when the
+calculation finished, 1 when it failed or the SCF did not converge, and 2 when a geometry optimization
+stopped short, with its last geometry written.
 
 ### Periodic boundary conditions on the command line
 
 A cell comes from an extended-XYZ `Lattice="…"` comment line, or from `--cell` — 1, 3, 6 or 9
 numbers (cube; `a b c`; `a b c α β γ`; or three lattice vectors). Which axes are periodic is set
 by `--pbc x|y|z|xy|xyz|none`, or **one axis at a time** with `--pbc-x` / `--pbc-y` / `--pbc-z`,
-which accumulate. `--no-pbc` drops the cell and runs the contents of it as a molecule.
+which accumulate. `--no-pbc` drops the cell and runs the contents of it as a molecule. `--cell` replaces the
+cell of the file together with its `pbc=`, and is periodic in all three directions unless told otherwise.
 
 ```
-am1_rs_cli energy    slab.xyz --cell 8.0 --pbc-x --pbc-y --kpts 4 4 1
-am1_rs_cli gradient  chain.xyz --kpts 1 1 8               # forces and stress
-am1_rs_cli optimize  chain.xyz --kpts 1 1 8 --relax-cell  # atoms and lattice
-am1_rs_cli frequencies chain.xyz --kpts 1 1 8             # phonons at q = 0
-am1_rs_cli phonons   chain.xyz --supercell 1 1 4 --qpath 0 0 0 0 0 0.5
+am1-rs energy      slab.xyz --cell 8.0 --pbc-x --pbc-y --kpts 4 4 1
+am1-rs gradient    chain.xyz --kpts 1 1 8               # forces and stress
+am1-rs optimize    chain.xyz --kpts 1 1 8 --relax-cell  # atoms and lattice
+am1-rs frequencies chain.xyz --kpts 1 1 8             # phonons at q = 0
+am1-rs phonons     chain.xyz --supercell 1 1 4 --qpath 0 0 0 0 0 0.5
 ```
 
 `energy`, `gradient`, `optimize` and `frequencies` take the periodic path whenever a cell is
-present; `charges`, `ir` and `molden` are molecular-only and say so rather than ignoring it.
-`--kpts` is the SCF's Monkhorst–Pack mesh; `phonons` takes `--supercell` and then either
-`--qpoints` (a list) or `--qpath` with `--qpath-points`, defaulting to the supercell's
-commensurate `q`.
-
-`pip install am1-rs-python` puts the same CLI on `PATH` as **`am1-rs`** (or `python -m am1_rs`,
-where the scripts directory is not on `PATH`). A wheel cannot ship the Rust binary alongside the
-extension module, so this is a Python front end over the same native bindings — same modes, same
-flags, and byte-identical output. `tests/test_cli_matrix.py` checks that by running **every mode
-against every combination of the options that apply to it** and diffing the two, rather than
-leaving it as a claim.
-
-```bash
-am1-rs energy examples/water.xyz
-```
+present; `charges`, `ir`, `orbitals` and `molden` are molecular only and refuse one. `--kpts` is the
+SCF's Monkhorst–Pack mesh; `phonons` takes `--supercell` and then either `--qpoints` (a list) or
+`--qpath` with `--qpath-points`, defaulting to the `q` the supercell represents exactly.
+`--realspace-cutoff` and `--exchange-cutoff` are in Å, `--pressure` in Hartree/Bohr³ (or Bohr², Bohr
+for a slab or chain), with `--relax-cell`.
 
 ### Large systems on the command line
 
@@ -165,17 +123,15 @@ am1-rs energy   cluster.xyz --dc --dc-buffer 7.0
 am1-rs optimize cluster.xyz --dc --opt-output relaxed.xyz
 ```
 
-A mode `--dc` does not cover **refuses** rather than ignoring the flag: `frequencies --dc` would
-return full-SCF frequencies at full-SCF cost, which is the one thing a user reaching for `--dc`
-is trying to avoid, and silently doing it is worse than saying so. The buffer radius is the
-accuracy knob, and it is not monotonic — see [`docs/divide-conquer.md`](docs/divide-conquer.md).
+The buffer radius is the accuracy knob: increase it until the property you care about stops moving.
+See [`docs/divide-conquer.md`](docs/divide-conquer.md).
 
 ## Rust API
 
-All Rust entry points are in **atomic units** (Hartree, Bohr) except the AM1 block's native eV
-(the `*_ev` fields) and ΔHf in kcal/mol. `Am1Options` carries `charge`, `multiplicity` (2S+1),
-`reference` (`Auto`/`Restricted`/`Unrestricted` — restricted vs unrestricted, independent of the
-multiplicity), SCF tolerances, and the accelerator choice.
+Energies are in eV and positions in Bohr; heats of formation in kcal/mol. `Am1Options` carries
+`charge`, `multiplicity` (2S+1), `reference` (`Auto`/`Restricted`/`Unrestricted`), SCF tolerances and
+limits. A charge or multiplicity given to the `Molecule` counts too; if both are given and disagree,
+that is an error.
 
 ```rust
 use am1_rs::{
@@ -186,7 +142,7 @@ use am1_rs::{
 
 let params = Am1Parameters::standard()?;          // embedded AM1 parameter set
 let mol = Molecule::from_xyz_file("examples/water.xyz", 0.0)?;   // charge = 0.0
-let opts = Am1Options::default();                 // RHF, A-DIIS→CDIIS, SAD guess
+let opts = Am1Options::default();                 // neutral singlet
 
 // Single point: energy, Mulliken charges, dipole, HOMO/LUMO, ΔHf.
 let r = Am1Calculator::with_options(params.clone(), opts.clone()).calculate(&mol)?;
@@ -217,13 +173,9 @@ The distribution is `am1-rs-python` (import module `am1_rs`):
 pip install am1-rs-python
 ```
 
-Wheels are published for manylinux and musllinux (x86_64, aarch64), macOS (x86_64, arm64) and
-Windows x64, so this normally compiles nothing. Where no wheel matches, `pip` falls back to the
-sdist and builds the crate under the shipping profile — fat LTO and a single codegen unit, which
-was measured at **1.9 GB peak resident and around six minutes** on a warm dependency cache. On a
-memory-capped machine that is an out-of-memory failure rather than a slow install. Thin LTO and
-more codegen units cut the linker's peak allocation for a few percent of run-time speed, and
-cargo's profile environment variables select them without touching the project:
+Where no wheel matches, `pip` builds the crate from the sdist, which needs Rust 1.85 or newer. The
+shipping profile (fat LTO, one codegen unit) takes about 2 GB of memory; on a smaller machine choose
+thin LTO and more codegen units:
 
 ```bash
 CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 pip install am1-rs-python
@@ -279,7 +231,7 @@ from ase import Atoms
 from am1_rs.ase import AM1
 
 crystal = Atoms("OH2", positions=xyz, cell=np.eye(3) * 6.0, pbc=True)
-crystal.calc = AM1(kpts=(2, 2, 2), exchange_cutoff=10.0)
+crystal.calc = AM1(kpts=(2, 2, 2))
 print(crystal.get_potential_energy())   # eV per cell
 print(crystal.get_stress())             # Voigt, eV/Å³
 ```
@@ -298,13 +250,13 @@ whole molecule reproduces the full SCF exactly. See
 
 ## AM1-BCC charges for AMBER
 
-`am1_rs_cli charges` runs the AM1 SCF for Mulliken charges, perceives the molecular graph,
+`am1-rs charges` runs the AM1 SCF for Mulliken charges, perceives the molecular graph,
 assigns antechamber **BCC atom types** (the numeric 11–91 scheme of `ATOMTYPE_BCC.DEF`), and
 applies the additive bond charge corrections from the **exact antechamber `BCCPARM.DAT`** (405
-parameters, embedded from AmberTools, GPL-3). Ethanol charges match antechamber closely
-(O −0.60, hydroxyl-H +0.40, …). The atom/bond typing is faithful for common organic molecules
-but not guaranteed byte-identical to antechamber's full typing engine for every edge case —
-see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Net charge is preserved.
+parameters, embedded from AmberTools, GPL-3). The corrections are
+those of antechamber itself for the 383 molecules and ions of the test suite, and warnings are printed
+for anything the perception is not sure of; see
+[`docs/scope.md`](docs/scope.md#am1-bcc). Net charge is preserved.
 
 ## Documentation
 
@@ -313,10 +265,8 @@ documents themselves:
 
 - [`docs/python-api.md`](docs/python-api.md) — complete Python API (native functions + ASE calculator).
 - [`docs/rust-api.md`](docs/rust-api.md) — complete Rust API (every public type and function, with examples).
-- [`docs/scope.md`](docs/scope.md) — feature matrix, known gaps, units contract. Each entry says
-  what was **measured**, not what was intended; it is the right place to check a claim made
-  anywhere else.
-- [`docs/methods.md`](docs/methods.md) — AM1 vs RM1, element coverage.
+- [`docs/scope.md`](docs/scope.md) — feature matrix, known gaps, units contract.
+- [`docs/methods.md`](docs/methods.md) — AM1 vs RM1, element coverage, agreement with MOPAC.
 - [`docs/pbc.md`](docs/pbc.md) — periodic boundary conditions: setup, conventions, **and the
   limitations, which matter**.
 - [`docs/divide-conquer.md`](docs/divide-conquer.md) — the formulation, and a precise statement
@@ -371,7 +321,4 @@ Every one of those files ships inside the wheel, under `dist-info/licenses/`, an
 the `.crate`: MIT requires its copyright and permission notice to accompany a copy and a statically
 linked binary is one, BSD-3-Clause clause 2 says the same of a binary redistribution, and
 Apache-2.0 §4(a)–(c) want the licence text, the retained attribution and the statement of changes.
-CI fails the release if any of them is missing, and `tests/attribution.rs` fails the build if the
-inputs that determine them drift.
-
-[`gfn1-rs`]: https://github.com/ss0832/gfn1-rs_proto
+`tests/attribution.rs` fails if the inputs that determine them drift.

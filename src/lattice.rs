@@ -85,6 +85,23 @@ pub struct Lattice {
 
 impl Lattice {
     pub fn new(cell: Mat3, periodic: [bool; 3]) -> Result<Self> {
+        if !cell
+            .col
+            .iter()
+            .all(|c| c.to_array().iter().all(|v| v.is_finite()))
+        {
+            return Err(Am1Error::InvalidInput(
+                "the cell vectors must be finite numbers".to_string(),
+            ));
+        }
+        let empty = (0..3).find(|&k| !periodic[k] && cell.col[k].norm() < 1.0e-8);
+        if let Some(axis) = empty {
+            return Err(Am1Error::InvalidInput(format!(
+                "cell vector {} has no length. The cell does not repeat along it, but it still \
+                 needs a vector that points out of the others, of any length",
+                ["a", "b", "c"][axis]
+            )));
+        }
         let inv_rows = cell.inverse_rows(DET_EPS).ok_or_else(|| {
             Am1Error::InvalidInput(
                 "the cell vectors are linearly dependent (zero volume)".to_string(),
@@ -112,12 +129,18 @@ impl Lattice {
         periodic: [bool; 3],
     ) -> Result<Self> {
         let deg = std::f64::consts::PI / 180.0;
-        let (alpha, beta, gamma) = (alpha_deg * deg, beta_deg * deg, gamma_deg * deg);
-        if gamma.sin().abs() < 1.0e-12 {
-            return Err(Am1Error::InvalidInput(
-                "cell angle gamma cannot be 0 or 180 degrees".to_string(),
-            ));
+        for (name, angle) in [
+            ("alpha", alpha_deg),
+            ("beta", beta_deg),
+            ("gamma", gamma_deg),
+        ] {
+            if !(angle > 0.0 && angle < 180.0) {
+                return Err(Am1Error::InvalidInput(format!(
+                    "cell angle {name} must be between 0 and 180 degrees, got {angle}"
+                )));
+            }
         }
+        let (alpha, beta, gamma) = (alpha_deg * deg, beta_deg * deg, gamma_deg * deg);
         let avec = Vec3::new(a, 0.0, 0.0);
         let bvec = Vec3::new(b * gamma.cos(), b * gamma.sin(), 0.0);
         let cx = c * beta.cos();
@@ -260,17 +283,24 @@ impl Lattice {
     }
 
     /// Wrap fractional coordinates into `[0, 1)` on periodic axes.
-    pub fn wrap_frac(&self, mut frac: Vec3) -> Vec3 {
-        if self.periodic[0] {
-            frac.x -= frac.x.floor();
-        }
-        if self.periodic[1] {
-            frac.y -= frac.y.floor();
-        }
-        if self.periodic[2] {
-            frac.z -= frac.z.floor();
-        }
-        frac
+    pub fn wrap_frac(&self, frac: Vec3) -> Vec3 {
+        let wrap = |v: f64, periodic: bool| {
+            if !periodic {
+                return v;
+            }
+            let w = v - v.floor();
+            // `-1e-17 - (-1)` rounds to exactly 1, which is outside the interval.
+            if w >= 1.0 {
+                0.0
+            } else {
+                w
+            }
+        };
+        Vec3::new(
+            wrap(frac.x, self.periodic[0]),
+            wrap(frac.y, self.periodic[1]),
+            wrap(frac.z, self.periodic[2]),
+        )
     }
 
     /// Wrap into `[-1/2, 1/2)` on periodic axes — the right convention for displacements,
@@ -298,51 +328,91 @@ impl Lattice {
 
     /// Minimum-image displacement, and the integer offset subtracted to reach it.
     ///
-    /// Rounding each fractional component finds the nearest image only for a cell whose
-    /// vectors are close to orthogonal; for a skew cell it can miss. Searching the 3×3×3
-    /// stencil around the rounded offset covers the triclinic case.
+    /// Exact for any cell, however skewed. Rounding each fractional component gives *an* image at
+    /// distance `r₀`; any closer one lies within `r₀` of the origin, and since the component of a
+    /// displacement normal to the planes of axis `i` is `(fᵢ − nᵢ) hᵢ` with `hᵢ` the plane
+    /// height, only `|fᵢ − nᵢ| ≤ r₀ / hᵢ` has to be searched. A fixed ±1 stencil, which this used
+    /// to be, misses the nearest image once a cell's off-diagonal exceeds its diagonal.
+    ///
+    /// Ties go to the smallest offset, so a displacement that is already minimal is returned
+    /// unchanged.
     pub fn minimum_image_with_offset(&self, delta: Vec3) -> (Vec3, ImageOffset) {
-        let frac = self.frac_of(delta);
-        let centre = [
-            if self.periodic[0] {
-                frac.x.round() as i32
+        let f = self.frac_of(delta).to_array();
+        let reduced = |n: [i32; 3]| {
+            if n == [0, 0, 0] {
+                delta
             } else {
-                0
-            },
-            if self.periodic[1] {
-                frac.y.round() as i32
-            } else {
-                0
-            },
-            if self.periodic[2] {
-                frac.z.round() as i32
-            } else {
-                0
-            },
-        ];
-        let mut best = delta;
-        let mut best2 = delta.norm2();
-        let mut best_off = [0_i32; 3];
-        let span = |p: bool| if p { -1..=1 } else { 0..=0 };
-        for ix in span(self.periodic[0]) {
-            for iy in span(self.periodic[1]) {
-                for iz in span(self.periodic[2]) {
-                    let off = [centre[0] + ix, centre[1] + iy, centre[2] + iz];
-                    let cart = self.cart_of(Vec3::new(
-                        frac.x - off[0] as f64,
-                        frac.y - off[1] as f64,
-                        frac.z - off[2] as f64,
-                    ));
-                    let r2 = cart.norm2();
-                    if r2 < best2 {
-                        best = cart;
-                        best2 = r2;
-                        best_off = off;
-                    }
+                delta - self.translation(ImageOffset { n })
+            }
+        };
+        let mut centre = [0_i32; 3];
+        for axis in 0..3 {
+            if self.periodic[axis] {
+                centre[axis] = f[axis].round() as i32;
+            }
+        }
+        let r0 = delta.norm().min(reduced(centre).norm());
+        let mut low = [0_i32; 3];
+        let mut high = [0_i32; 3];
+        for axis in 0..3 {
+            if self.periodic[axis] {
+                let reach = r0 / self.plane_height(axis).max(RANGE_EPS) + 1.0e-9;
+                low[axis] = (f[axis] - reach).ceil() as i32;
+                high[axis] = (f[axis] + reach).floor() as i32;
+            }
+        }
+        let size = |n: [i32; 3]| n.iter().map(|v| i64::from(*v).abs()).sum::<i64>();
+        let mut best = (reduced(centre), centre);
+        let mut consider = |n: [i32; 3]| {
+            let d = reduced(n);
+            let (r2, b2) = (d.norm2(), best.0.norm2());
+            let tie = 1.0e-12 * b2.max(1.0);
+            if r2 < b2 - tie || (r2 <= b2 + tie && size(n) < size(best.1)) {
+                best = (d, n);
+            }
+        };
+        for i in low[0]..=high[0] {
+            for j in low[1]..=high[1] {
+                for k in low[2]..=high[2] {
+                    consider([i, j, k]);
                 }
             }
         }
-        (best, ImageOffset { n: best_off })
+        (best.0, ImageOffset { n: best.1 })
+    }
+
+    /// Length of the shortest nonzero translation, or `None` without a periodic direction.
+    ///
+    /// Not the shortest cell *vector*: in a skewed cell a difference of two vectors can be
+    /// shorter than either.
+    pub fn shortest_translation(&self) -> Option<f64> {
+        let shortest_vector = self
+            .periodic_axes()
+            .into_iter()
+            .map(|i| self.cell.col[i].norm())
+            .fold(f64::INFINITY, f64::min);
+        if !shortest_vector.is_finite() {
+            return None;
+        }
+        self.image_offsets(shortest_vector * (1.0 + 1.0e-12))
+            .into_iter()
+            .filter(|o| !o.is_origin())
+            .map(|o| self.translation(o).norm())
+            .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))))
+    }
+
+    /// The lattice whose vectors are `n[i]` times this one's on the periodic axes: the cell of an
+    /// `n₁×n₂×n₃` supercell, or the Born–von Kármán cell of a k-point mesh of that size.
+    pub fn repeated(&self, n: [usize; 3]) -> Self {
+        let mut out = *self;
+        for axis in 0..3 {
+            if self.periodic[axis] {
+                let f = n[axis].max(1) as f64;
+                out.cell.col[axis] = out.cell.col[axis] * f;
+                out.inv_rows[axis] = out.inv_rows[axis] / f;
+            }
+        }
+        out
     }
 
     #[inline]
@@ -381,7 +451,8 @@ impl Lattice {
         for axis in 0..3 {
             if self.periodic[axis] {
                 let h = self.plane_height(axis).max(RANGE_EPS);
-                range[axis] = (cutoff / h).ceil() as i32 + 1;
+                // Saturating: a float-to-int cast clamps, and the +1 must not wrap after it.
+                range[axis] = ((cutoff / h).ceil() as i32).saturating_add(1);
             }
         }
         range
@@ -454,7 +525,7 @@ impl Lattice {
             } else {
                 (u.dot(normal) / n).abs()
             };
-            range[axis] = (cutoff / h.max(RANGE_EPS)).ceil() as i32 + 1;
+            range[axis] = ((cutoff / h.max(RANGE_EPS)).ceil() as i32).saturating_add(1);
         }
         range
     }

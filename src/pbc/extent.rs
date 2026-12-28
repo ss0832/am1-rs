@@ -12,8 +12,8 @@
 //!
 //! That ingredient is a thickness for a slab, or a cross-sectional area for a wire. It is a claim
 //! about the material — where the layer stops — and nothing in a supercell fixes it, which is why
-//! it is required and never defaulted. The same rule [`crate::pbc::ewald1d::AxisConvention`] and
-//! `dielectric_function`'s `chain_radius` already follow.
+//! it is required and never defaulted. `dielectric_function`'s `chain_radius` follows the
+//! same rule.
 //!
 //! # The conversion is a depolarization problem, not a division
 //!
@@ -154,8 +154,8 @@ fn scalar_epsilon(chi: f64, n: f64) -> Result<f64> {
     if denom <= 1.0e-12 {
         return Err(Am1Error::InvalidInput(format!(
             "the assigned extent is too small for this cell's own response: the depolarization \
-             denominator `1 - 4πNχ` came out {denom:.6e}, so ε would be infinite or negative. \
-             χ = {chi:.6} is the polarizability spread over the volume you assigned, and a body \
+             denominator `1 - 4*pi*N*chi` came out {denom:.6e}, so eps would be infinite or negative. \
+             chi = {chi:.6} is the polarizability spread over the volume you assigned, and a body \
              cannot be thinner than the polarization it carries. Assign more extent, or check \
              that the polarizability is the one you meant."
         )));
@@ -165,19 +165,15 @@ fn scalar_epsilon(chi: f64, n: f64) -> Result<f64> {
 
 /// Symmetric 2 × 2 eigendecomposition: returns `(λ₁, λ₂, cos θ, sin θ)` with the eigenvector of
 /// `λ₁` at angle `θ`.
+///
+/// The angle comes from `atan2`, which is accurate however close the matrix is to diagonal. The
+/// vector `(b, λ₁ − a)` is not: it is a cancellation when `b` is rounding noise, and picked the
+/// other axis for one near-diagonal matrix in fourteen.
 fn eig2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
-    if b.abs() < 1.0e-300 {
-        return (a, d, 1.0, 0.0);
-    }
-    let tr = a + d;
-    let diff = a - d;
-    let disc = (diff * diff + 4.0 * b * b).sqrt();
-    let l1 = 0.5 * (tr + disc);
-    let l2 = 0.5 * (tr - disc);
-    // Eigenvector for `l1`: `(b, l1 - a)`, normalized.
-    let (vx, vy) = (b, l1 - a);
-    let n = (vx * vx + vy * vy).sqrt();
-    (l1, l2, vx / n, vy / n)
+    let mean = 0.5 * (a + d);
+    let half = (0.5 * (a - d)).hypot(b);
+    let (sin, cos) = (0.5 * (2.0 * b).atan2(a - d)).sin_cos();
+    (mean + half, mean - half, cos, sin)
 }
 
 /// The dielectric tensor implied by a polarizability, an assigned extent, and the shape that goes
@@ -372,6 +368,31 @@ pub fn dielectric_tensor_with_extent(
 #[cfg(test)]
 mod extent_component_tests {
     use super::*;
+
+    #[test]
+    fn a_nearly_diagonal_block_keeps_its_own_axes() {
+        for (a, d) in [
+            (1.1173, 1.1463),
+            (1.1463, 1.1173),
+            (0.3, 0.30000001),
+            (2.0, 2.0),
+        ] {
+            for exponent in (-20..0).step_by(1) {
+                for sign in [-1.0, 1.0] {
+                    let b = sign * 0.7 * 10.0_f64.powi(exponent);
+                    let (l1, l2, c, s) = eig2(a, b, d);
+                    let back = [
+                        l1 * c * c + l2 * s * s - a,
+                        (l1 - l2) * c * s - b,
+                        l1 * s * s + l2 * c * c - d,
+                    ];
+                    let worst = back.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+                    assert!(worst < 1.0e-15 * 8.0, "{a} {b} {d}: {back:?}");
+                }
+            }
+        }
+        assert_eq!(eig2(1.0, 0.0, 1.0), (1.0, 1.0, 1.0, 0.0));
+    }
 
     fn iso(a: f64) -> [[f64; 3]; 3] {
         [[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]]

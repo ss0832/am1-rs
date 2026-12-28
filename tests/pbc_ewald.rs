@@ -240,7 +240,8 @@ fn the_periodic_stress_does_not_depend_on_the_splitting_parameter() {
     for scale in [0.6_f64, 1.0, 1.7, 2.5] {
         let alpha = base * scale;
         let kernel = LongRangeKernel::Bulk(EwaldSum::new(&cell, alpha, 1.0e-13).unwrap());
-        let s = LongRangeMonopole::energy_strain(&molecule, &neighbors, &kernel, &charges).unwrap();
+        let monopole = LongRangeMonopole::new(&molecule, &neighbors, kernel, None).unwrap();
+        let s = monopole.energy_strain(&molecule, &charges);
         eprintln!(
             "    {alpha:12.6}  {:15.9}  {:15.9}  {:15.9}",
             s[0][0], s[0][1], s[2][2]

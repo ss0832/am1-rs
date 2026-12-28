@@ -7,7 +7,7 @@ AM1 family. Material derived from it in this repository:
 |---|---|---|
 | `src/data/rm1_parameters.csv` | `src/models/parameters_for_RM1_C.F90` | the RM1 per-element parameters, extracted from MOPAC's Fortran tabulation |
 | `tools/extract_rm1_parameters.py` | — | the extractor itself: original to this project, retained so the extraction above is reproducible rather than a set of hand-copied numbers |
-| `src/data_tables.rs` — `EHEAT_KCAL` | the same `eheat` quantity as `src/models/parameters_C.F90` | experimental atomic heats of formation. **Most values agree with MOPAC's; several do not** — see below |
+| `src/data_tables.rs` — `EHEAT_KCAL` | the same `eheat` quantity as `src/models/parameters_C.F90` | experimental atomic heats of formation. Set to MOPAC's in 1.0.0 — see below |
 
 ### What was checked, and what it did and did not establish
 
@@ -25,11 +25,9 @@ the fourteen-slot gap. Comparing values as well as shape:
   systematically: Ti 47.867 against MOPAC's 47.90, Tc **97.0** against 98.9062, Sn 118.71 against
   118.69, W 183.84 against 183.85, Os 190.23 against 190.20. Those are modern IUPAC standard
   atomic weights against MOPAC's older set. It has been removed from the table above.
-- **`EHEAT_KCAL` mostly agrees but not everywhere.** Eighteen entries at `Z ≤ 86` differ from this
-  commit, including sodium (25.850 against MOPAC's 25.650) and vanadium (122.300 against 122.900),
-  besides the lanthanides. So it is not a copy of *this* release either. It is listed, at its
-  original strength, as reproducing the same tabulated quantity; where the two disagree this
-  crate's values are what its own reference tests are calibrated against.
+- **`EHEAT_KCAL` agreed mostly, not everywhere**: among others for sodium (25.850 against 25.650) and
+  vanadium (122.300 against 122.900). In 1.0.0 every entry that this crate has was set to that of
+  MOPAC 23.2.6. The lanthanides and technetium are left at zero.
 - `N_S`, `N_P` and `QN` are the neutral-atom valence configuration and valence shell — periodic
   table facts with no MOPAC-specific content. They were listed here in error and are not.
 
@@ -44,7 +42,7 @@ attributed to a source that has been checked and does not have it.
   slots were reopened above caesium and entries 57–69 moved to the positions their elements
   actually occupy, which is the indexing MOPAC itself uses. The reopened lanthanide slots are left
   at zero; MOPAC has values there and this crate does not use them, since no parameter set covers
-  those elements.
+  those elements. In 1.0.0 the other entries were set to MOPAC 23.2.6's.
 - **`src/data/rm1_parameters.csv`.** Reshaped from Fortran source into CSV by
   `tools/extract_rm1_parameters.py`; the values are unaltered. Only RM1's main-group set is
   extracted (see below).
@@ -119,9 +117,8 @@ that is complied with:
 
 ## A note on constants, because it changes numbers
 
-This crate uses MOPAC7's historical physical constants (`a0 = 0.529167`, `1 au = 27.21 eV`,
-`1 eV = 23.061 kcal/mol`), because the AM1 and RM1 parameters were fitted against them; modern
-MOPAC defaults to CODATA values. Measured against MOPAC 22's own reference outputs, this leaves a
-systematic **+0.03 kcal/mol** offset in the heat of formation — identically for AM1 and RM1 — while
-optimized bond lengths agree to ~1e-4 Å and Koopmans ionization potentials to ~4e-4 eV.
-`tests/mopac_reference.rs` measures this rather than asserting it away.
+This crate uses the CODATA 2018 constants, as MOPAC does (`a0 = 0.529177210903 Å`,
+`1 au = 27.211386245988 eV`, `1 eV = 23.060547830619 kcal/mol`). Releases through 0.2.3 used
+those of MOPAC7 (`0.529167`, `27.21`, `23.061`), which left heats of formation about 0.03 kcal/mol
+from MOPAC's for a small molecule. `tests/mopac_points.rs` holds more than a thousand heats of
+formation against MOPAC 23.2.6.

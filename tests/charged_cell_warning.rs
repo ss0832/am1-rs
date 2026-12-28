@@ -20,7 +20,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{run_pbc_scf, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 fn water(shift: Vec3) -> Vec<Atom> {
     [
@@ -169,4 +169,29 @@ fn a_charged_cell_still_warns_and_the_text_matches_the_dimensionality() {
             "CLI output has to encode under cp932 and the C locale:\n{text}"
         );
     }
+}
+
+/// Without the Ewald sum the energy of a charged crystal grows with the cutoff, and that is what divide
+/// and conquer has to say of it too.
+#[test]
+fn divide_and_conquer_warns_of_the_sum_that_it_used() {
+    use am1_rs::divide_conquer::{run_divide_conquer, DcOptions};
+    let params = Am1Parameters::standard().unwrap();
+    let text = |ewald: bool| {
+        let options = am1_rs::Am1Options {
+            charge: 1.0,
+            multiplicity: 2,
+            ewald,
+            ..Default::default()
+        };
+        let r = run_divide_conquer(&cubic_cell(12.0), &params, &options, &DcOptions::default());
+        r.unwrap().charged_cell_warning.expect("a charged cell")
+    };
+    let by_mesh = |ewald| {
+        let r = run_pbc_scf(&cubic_cell(12.0), &params, &opts(1.0, 2, 40.0, ewald)).unwrap();
+        r.charged_cell_warning.expect("a charged cell")
+    };
+    assert_eq!(text(true), by_mesh(true));
+    assert_eq!(text(false), by_mesh(false));
+    assert_ne!(text(true), text(false));
 }

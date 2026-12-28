@@ -37,8 +37,10 @@ chain = Atoms("OH2", positions=..., cell=[[3.2, 0, 0], [0, 24, 0], [0, 0, 24]],
 chain.calc = AM1(kpts=(8, 1, 1))
 ```
 
-Mesh entries along a non-periodic direction are ignored — `kpts=(8, 8, 8)` on a chain is an
-8-point mesh, not 512. A slab has no dispersion normal to its surface, and sampling it would be
+Mesh entries along a non-periodic direction are ignored: `kpts=(8, 8, 8)` on a chain is an
+8-point mesh, not 512. The defaults of the Python and ASE layers sample Γ alone; a small cell needs
+a mesh, and a mesh too coarse to hold the chemical bonds is refused with an error that says how
+many points are missing (see [the exchange](#the-exchange-and-the-mesh)). A slab has no dispersion normal to its surface, and sampling it would be
 sampling nothing.
 
 ### Extended XYZ
@@ -133,103 +135,84 @@ There are two, and they do **not** share an SCF:
 
 | route | SCF | k-sampling | smearing |
 |---|---|---|---|
-| frozen phonon (`phonons`, `ForceConstants::from_supercell`) | the **molecular** solver, run on a supercell | Γ of the supercell only | **none** — `Am1Options` has no smearing |
-| DFPT (`dfpt`) | the **k-point** solver | whatever `kpts` says | `smearing_ev`, since 0.2.3 |
+| frozen phonon (`phonons`, `ForceConstants::from_supercell`) | the **molecular** solver, run on a supercell | Γ of the supercell only | **none**: `Am1Options` has no smearing |
+| DFPT (`dfpt`) | the **k-point** solver | whatever `kpts` says | `smearing_ev` |
 
-For a **molecular** solid the frozen-phonon route is the right one and is well behaved:
-polyethylene reproduces every measured band to 1.5–5.3 %, the cubic perovskite NH₄ZnF₃ comes out
-with every symmetry-required degeneracy exact, and dimethylzinc's Zn–C stretches land within 6 %.
-
-For a **dense inorganic** solid it is not, and the failure looks like an SCF problem when it is a
-sampling one. Zincblende AlP converges in 31 iterations on a 4×4×4 k-mesh and does not converge at
-all at 1×1×1 or 2×2×2 — and the supercell route is 1×1×1 by construction. Use DFPT there:
+For a **molecular** solid the frozen-phonon route is the right one. For a **dense inorganic** solid
+it is Γ of a supercell, and a supercell of affordable size is a coarse mesh. An ionic `Φ(T)` also has
+an `R⁻³` dipole tail that no affordable supercell holds. Use DFPT there:
 
 ```python
 r = am1_rs.dfpt(Z, xyz, cell, pbc, q_points=[[0, 0, 0]], kpts=(6, 6, 6))
 ```
 
-Through 0.2.3 this example read `kpts=(4, 4, 4), smearing_ev=0.2`, and two things were wrong with
-it. `native.dfpt` never forwarded `smearing_ev` to the binding, so the run was unsmeared whatever
-you passed; and once it *was* forwarded, that combination is
-[refused](#fractional-occupations-are-refused-not-approximated) — AlP at `kT = 0.2` leaves `2e-6`
-of an electron in a band the CPHF classifier can place in neither the occupied nor the virtual set.
-A 6×6×6 mesh with no smearing is accepted and is where AlP's reported frequencies come from
-(`459 / 459 / 563` cm⁻¹). Smearing remains the right tool where it works — cubic BN at 4×4×4 and
-`smearing_ev = 0.3` is accepted, measured.
+Energies per primitive cell against the mesh, which is the first thing to converge (lattice
+constants 5.4635, 3.6157 and 3.567 Å, no smearing):
 
-The difference is not marginal. On rocksalt ZnO at Γ, DFPT returns the threefold-degenerate
-optical mode the cubic symmetry requires (`475.8, 475.8, 496.4`) where a 2×2×2 supercell breaks it
-(`493.5, 499.8, 547.9`), and at the zone boundary the supercell route produces spurious imaginary
-branches that DFPT does not. That is expected: an ionic `Φ(T)` has an `R⁻³` dipole tail, so no
-affordable supercell is converged, while DFPT truncates nothing in real space.
+| crystal | 2×2×2 | 4×4×4 | 6×6×6 |
+|---|---|---|---|
+| zincblende AlP | −177.3884 eV | −178.5739 eV | −178.6151 eV |
+| cubic BN | −277.2416 eV | −279.2638 eV | −279.3292 eV |
+| diamond | −254.5901 eV | −255.8329 eV | −255.8612 eV |
 
-**What smearing does and does not do.** It converges the *ground state* on a coarse mesh, and that
-is not a small thing: cubic BN at a 4×4×4 mesh does not converge at all with sharp filling and
-takes 92 iterations at `smearing_ev = 0.3`. What it does not do is make a metal describable — the
-coupled-perturbed equations built on top assume integer occupations, so this is a way to reach a
-converged *insulating* state on a mesh you can afford.
+At 1×1×1 all three are refused, because the mesh cannot hold a bond.
 
-Since 0.2.3 that distinction is enforced rather than described: the response checks the
-**converged occupations** and refuses if they are fractional. It does not check the smearing width,
-so BN at `kT = 0.3` — a gapped state reached with smearing — is accepted, which is the whole point.
-See [Fractional occupations](#fractional-occupations-are-refused-not-approximated).
-
-Where smearing does not help, the mesh usually does: the same BN converges in 46 iterations at
-6×6×6 with no smearing at all, and its DFPT phonons come out at Γ as `0, 0, 0, 1084, 1139, 1139`
-against a measured TO of 1055 cm⁻¹ — 2.8 %. At 4×4×4 the response does not converge at any
-smearing width. **Try the mesh before the smearing.**
+**The supercell route keeps every primitive cell alike.** `Φ(T)` exists only then. A small supercell
+can have a lower electronic state that breaks the translation symmetry (2×2 graphene at Γ has a
+bond-alternating one, 4 meV per cell below). The force constants are still those of the symmetric
+state, and `reference_stable` is `False`, with a warning. Compare a larger supercell.
 
 **Reading an acoustic branch.** Three frequencies are zero at `q = 0`, guaranteed by the sum rule
 — but they are not necessarily the three *lowest*. A structure that is not a minimum has genuinely
-imaginary modes that sort below them: wurtzite ZnO comes out `−80, −80, 0, 0, 0` and rutile GeO₂
-`−166, 0, 0, 0, 95, …`, both of which are three zeros plus an instability, not a broken sum rule.
-Check for three entries **at** zero, not at the front of the sorted list.
+imaginary modes that sort below them. Check for three entries **at** zero, not at the front of the
+sorted list.
 
 **Where AM1 itself runs out.** `max_image_overlap` is the diagnostic: NDDO's working equations
-assume an atom has no overlap with its own periodic images, and it is 0.29 for polyethylene, 0.33
-for graphene and 0.20 for AlP. Bulk diamond's k-point SCF does not converge at all. A model fitted
-to molecules is being asked about a covalent solid, and it says so.
+assume an atom has no overlap with its own periodic images, and it is 0.17 for graphene, 0.15 for
+diamond, 0.20 for silicon and 0.21 for AlP. A model fitted to molecules is being asked about a
+covalent solid, and that number is the size of the assumption it breaks.
 
-**Following a mode.** Both routes return eigenvectors since 0.2.3 — `eigenvectors=True` on
+**Following a mode.** Both routes return eigenvectors — `eigenvectors=True` on
 `phonons`, `ForceConstants::modes` in Rust — in two conventions, `polarization` (orthonormal, for
 sums over modes) and `displacements` (`e_a/√m_a`, for moving a structure). Use `displacements` to
-follow an imaginary mode downhill and re-relax; that is how this release established that
-Al₂(CH₃)₆'s two imaginary modes are a genuine index-2 saddle, 6.96 eV above a minimum at which AM1
-has dissociated the methyl bridges entirely.
+follow an imaginary mode downhill and re-relax.
 
 ## The SCF when it will not converge
 
-`PbcOptions::adaptive` (on by default) watches the residual and switches strategy, because the two
-ways a periodic SCF fails are distinguishable from the trace and need opposite remedies:
+Every pass diagonalizes at each k point, fills the bands, and builds the Fock matrix of the density
+that comes out. The next one is chosen by
 
-| what the trace does | what it means | what the controller does |
-|---|---|---|
-| grows, or oscillates | charge sloshing — long-wavelength charge transfer overshooting | Kerker preconditioning, mixing to 0.1, DIIS history discarded |
-| decays at a ratio above 0.99 | a near-degenerate Fermi level | raise the electronic temperature, then **anneal it back** |
-| falls steadily | nothing is wrong | Pulay/DIIS at a mixing of 0.3 |
+1. **energy interpolation** (EDIIS) far from the solution: the energy is quadratic in the density, so
+   the best mixture of the densities seen so far is known exactly;
+2. **commutator extrapolation** (Pulay's DIIS) once `[F, P]` is small;
+3. when neither makes progress (`PbcOptions::adaptive`, on by default), **direct minimization** over
+   orbital rotations if every band is full or empty, or **optimal damping** if some are partly filled.
+   No step of either may raise the energy.
 
-The annealing is the part that matters for the number you get. Smearing changes the **fixed
-point**, not merely the path to it — a system's converged energy at 0.5 eV is not its energy at
-0.05 eV — so the temperature is walked back down and convergence is not accepted until the
-requested smearing is restored. A result that says `converged` converged at the smearing you asked
-for.
+A converged state can still be a saddle point. Where that is possible at all (open shells, small gaps)
+the lowest curvature is computed and the SCF goes on downhill from there; open shells are also started
+over from other densities, and the lowest state wins. `PbcResult::stable` says what was found, and
+`check_stability = false` turns it off.
 
-`PbcResult::fallback` reports what happened: `kerker_kappa`, `final_mixing`, `max_smearing_ev` and
-`diis_resets`. Read `max_smearing_ev` — a system that needed 1 eV to move at all is telling you
-something about its Fermi surface, and that should not be invisible in a converged result.
+With partly filled bands there is no such analysis, and `stable` is `None`. The SCF is then started
+over from the state it finds without smearing, from hotter ones and from scrambled densities, and
+the one of lowest free energy is returned. Without that a chain whose gap closes over the first guess
+stayed in a metallic state up to 1.8 eV too high. In a cell where a run costs nothing (up to 160
+orbitals × k points) this goes on until the lowest state has come up several times; in a larger one it
+is four starts, and a state may be missed.
 
-**Kerker, without a plane-wave grid.** The usual factor `A(q) = q²/(q² + q₀²)` indexes the density
-by `q`; here the density is real-space blocks over an atom-centred basis, and transforming over the
-lattice-translation index instead projects onto far fewer k-points than translations, throwing most
-of the residual away. Written against the Coulomb kernel the same function is `A = (1 + κγ)⁻¹` with
-`κ = q₀²/4π`, and that form needs nothing plane-wave-specific: NDDO's monopole kernel `γ_ab` is the
-atom-resolved Coulomb interaction and is already assembled. It is applied to the **net charge per
-atom only** — intra-atomic rehybridization and bond-order changes are short-ranged, are not what
-sloshes, and damping them would slow every system down to fix a few.
+Without smearing a k mesh gets no such search: a converged state with whole bands is left if it is a
+saddle point, compared with a few scrambled starts and with electrons moved between bands, and that
+is all. Where the gap is small there can be several minima, and which one is found then depends on
+how the lattice vectors are written. Of 40 sheets tried, three do: phosphorus on a 4 × 4 mesh has
+states 0.03 eV apart, BAl on 5 × 5 0.04 eV and B₂ on 4 × 4 0.02 eV, each reported with `stable` true.
+For such a system compare a run with some smearing, which is searched further.
 
-None of this rescues a system outside NDDO's domain. Where `max_image_overlap` says the model does
-not apply, the fallback will report a large `max_smearing_ev` and still not converge, which is the
-correct outcome.
+`PbcResult::fallback` reports what was needed: `minimized_passes`, `damped_passes`, `diis_resets` and
+`descents`. The requested smearing is never changed on the way.
+
+`mixing` acts only on plain linear mixing, that is with `diis_history` below 2. An SCF that does not
+converge is an error in the Python and ASE layers. More k points usually help more than smearing.
 
 ### Fractional occupations are refused, not approximated
 
@@ -239,7 +222,7 @@ occupation. There is no `∂f/∂ε` term anywhere in the coupled-perturbed equa
 surface cannot redistribute charge under the perturbation, and a partially filled band is a term
 the equations **do not have** rather than a small error in the answer.
 
-Through 0.2.2 both paths ran regardless, and each went wrong in its own quiet way:
+Each path would otherwise go wrong in its own quiet way:
 
 | path | what it does with a partially filled band |
 |---|---|
@@ -249,25 +232,22 @@ Through 0.2.2 both paths ran regardless, and each went wrong in its own quiet wa
 Both now raise `Am1Error::FractionalOccupation` (a `ValueError` in Python), naming the k-point, the
 band, the occupation and the smearing.
 
-**Smearing is not what is refused.** This matters, because smearing is exactly what the section
-above tells you to reach for on a dense inorganic solid. The judgement is on the *converged
+A band that is full may also *touch* an empty one: two levels that symmetry makes equal differ by a
+rounding, and one of them is filled. The occupations are then whole and the response is still that of
+a metal, so bands closer than 1e-3 eV at the Fermi level are refused as well, over `k` and `k + q`
+together.
+
+**Smearing is not what is refused.** A small-gap ground state may need it. The judgement is on the *converged
 occupations*, not on `smearing_ev > 0`: a gapped system's conduction band holds about
 `exp(−gap/2kT)` electrons, which crosses `1e-6` only when the gap falls under roughly `27·kT`.
-Measured, in `tests/fractional_occupations.rs`:
+`tests/fractional_occupations.rs` holds cases on both sides: cubic BN with `kT = 0.2` is
+accepted, zincblende AlP with `kT = 0.2` is refused.
 
-```text
-cubic BN,       4x4x4, kT = 0.3   accepted     <- the case docs recommend
-cubic BN,       6x6x6, kT = 0     accepted
-zincblende AlP, 6x6x6, kT = 0     accepted     <- the mesh AlP's reported frequencies use
-zincblende AlP, 4x4x4, kT = 0.2   REFUSED, worst fractional occupation 1.794e-6
-zincblende AlP, 6x6x6, kT = 0.2   REFUSED, 1.957e-6
-```
-
-AlP under smearing refusing at `2e-6` looks like a threshold worth loosening, and it is not. At
-`2e-6` the classifier puts that band in neither set, so the CPHF response omits **the whole band**;
-the cut is not an accuracy tolerance but the exact point at which the code stops being able to
-represent the level, which is why `INTEGER_OCCUPATION_TOL` is a constant and the way out is a
-yes/no. The remedy for AlP is the one this document already gives — 6×6×6 with no smearing.
+A refusal at a small occupation looks like a threshold worth loosening, and it is not. The classifier puts that
+band in neither set, so the CPHF response omits **the whole band**; the cut is not an accuracy
+tolerance but the point at which the code stops being able to represent the level, which is why
+`INTEGER_OCCUPATION_TOL` is a constant and the way out is a yes/no. The remedy is less smearing, on a
+finer mesh if the ground state needs it.
 
 **If you want the old number anyway**, `PbcOptions::require_integer_occupations = false`, or
 `allow_fractional_occupations=True` on the Python response entry points, or
@@ -276,32 +256,33 @@ between an error and a known-wrong answer, not between two accuracies.
 
 ## Limitations
 
-### The exchange taper
+### The exchange and the mesh
 
-NDDO carries a genuine two-centre **exchange** term whose integral decays as `1/R`. It is finite
-only because the density-matrix element it contracts against, `P(ν_a, σ_b)`, decays with
-separation. At **Γ-only** sampling the real-space density matrix is `P(0,T) = P(Γ)` for *every*
-translation — it does not decay at all — and the exchange sum over images diverges like
-`Σ_T 1/|T|`. This is the standard Hartree–Fock exchange divergence at Γ, inherited by NDDO; it
-is not an arithmetic slip.
+NDDO carries a genuine two-centre **exchange** term whose integral decays only as `1/R`. The sum over
+images is finite because the density-matrix element it contracts against decays with separation. A
+density matrix sampled on `N` k points does not decay for ever: it **repeats** every `N` cells. Past
+half of that repeat the same element would be counted again. At Γ it repeats in every cell, and one
+water molecule in a 6 Å cube came out 138 eV too low through 0.2.3.
 
-Measured on a single neutral carbon atom, where the monopole terms must cancel exactly:
-**−4.440 Ha** isolated, **−4.740 Ha** in a 40 Bohr cell, **−10.101 Ha** in a 15 Bohr cell.
+So the exchange is summed out to `min(exchange_cutoff, L/2)`, with `L` the shortest repeat of the
+sampled density: the mesh times the cell. Three consequences:
 
-`exchange_cutoff` (Bohr) truncates the exchange where the density matrix would have decayed. It
-is a **quintic smoothstep** from `0.8·r_off` to `r_off`, not a step: a discontinuous weight would
-make the energy discontinuous in geometry, forces would acquire a delta at the cutoff, and
-molecular dynamics would stop conserving energy. The taper has continuous value, first and second
-derivatives, and its own derivative is carried through the analytic gradient and stress.
+* **The mesh is the convergence parameter.** A finer mesh reaches further. `exchange_cutoff`
+  (20 Bohr by default) only matters once the mesh supports it.
+* **A mesh whose limit would cut through a chemical bond is refused**, with an error that names the
+  k points needed.
+* **Forces, stress and response are derivatives at the cutoff in force.** Under a strain `L/2` changes
+  too, and the analytic stress does not follow that. A cell relaxation holds the cutoffs while it
+  descends, and settles them anew when the cell has changed by enough to matter and at the end, so
+  its last energy is that of a fresh calculation. To compare a stress with a finite difference, set `exchange_cutoff` below `L/2`.
 
-It is applied by **distance alone**, deliberately, not by whether the partner is a periodic
-image. The same physical pair is an intra-cell pair in a supercell and an image pair in the
-primitive cell; keying the truncation on which one it is would make a supercell disagree with its
-own primitive cell — the sharpest test this code has.
+`limit_exchange_to_mesh = false` restores the unlimited sum, for studying it.
 
-**This is a documented approximation, not a convergence parameter you can ignore.** With a
-k-point mesh the density matrix decays on its own and the taper matters much less; at Γ in a
-dense cell it matters a great deal. Check that your result is stable against it.
+The cutoff is a **quintic smoothstep** from `0.8·r_off` to `r_off`, not a step: a discontinuous
+weight would make the energy discontinuous in geometry, and molecular dynamics would stop
+conserving energy. Its derivative is carried through the analytic gradient and stress. It acts by
+**distance alone**, not by whether the partner is a periodic image, so that a supercell agrees with
+its own primitive cell.
 
 ### Phonons at arbitrary `q`
 
@@ -360,17 +341,10 @@ Two things are refused rather than worked around. A **time-reversal-folded** mes
 `k` with `−k`, exact for the ground state and a different pairing from `k → k + q`. And a `q`
 with a component along a **non-periodic axis**: no lattice translation carries that phase.
 
-> **Fixed in 0.2.1.** Before this the solver built its own Γ-centred grid from `kmesh.sizes()`
-> alone, so a `MonkhorstPackShifted` request gave the ground state `{−¼, +¼}` and the response
-> `{0, ½}` — two different samplings, one of them not the one the density came from. Nothing
-> announced it. The two meshes differ by 2.9 × 10⁻² eV/Bohr² on the test chain, against the
-> 1.2 × 10⁻⁹ the identity now holds to.
-
 #### The long-range term in the response
 
-**New in 0.2.1**, and 3D only: `LongRangeMonopole` is three-dimensional, so on a chain or a slab
-there is nothing to add and `LongRange::Require` is refused rather than silently ignored.
-`LongRange::Auto` — the default — includes it on a 3D cell and accepts its absence elsewhere.
+`LongRange::Auto`, the default, includes it on any periodic cell: the phased kernel dispatches to the
+three-dimensional, Parry and one-dimensional forms. `LongRange::Require` errors only on a molecule.
 
 The phased kernel is `EwaldSum::phased_pair_potential`, which returns the value, gradient and
 Hessian of
@@ -383,8 +357,7 @@ Hessian of
 in one pass. Poisson summation with the phase carried through puts the reciprocal sum on the
 lattice **shifted by `−q`**, not on `G` — so the shell that truncates it is centred on `q` too.
 
-**Which element is dropped is `k = 0`, not `G = 0`.** This is a correction to what 0.2.0's docs
-recorded as settled. `k = 0` occurs only when `q` is itself a reciprocal lattice vector, i.e.
+**Which element is dropped is `k = 0`, not `G = 0`.** `k = 0` occurs only when `q` is itself a reciprocal lattice vector, i.e.
 when `q` folds to Γ, and there it is exactly the divergent term the neutralizing background
 cancels — so the rule reduces to this module's tin-foil `Σ_{G≠0}` at `q = 0`. Dropping the
 long-wavelength element `k = −q` instead is the tempting alternative, because it keeps the
@@ -428,12 +401,10 @@ The cutoff-independence rows are the sharp ones: the correction is *defined* as 
 lattice sum minus what the pair list already counted, so moving the cutoff moves work between
 the two halves and the total must not budge. It does not, to machine precision, at finite `q`.
 
-At the level of the assembled `D(q)` the same test leaves a residual — the correction takes the
-cutoff dependence at `q = ¼` from 3.1 × 10⁻² to 2.0 × 10⁻², not to zero. That residual is **not**
-the monopole channel, which the row above shows is exact; it is the `R⁻³` Klopman–Ohno tail,
-which the monopole correction does not cover and which the real-space sum is left to handle. At
-`q = 0` charge neutrality cancels it shell by shell, and at finite `q` the phases spoil that
-cancellation, which is why the two `q` differ by an order of magnitude.
+The assembled `D(q)` also carries the slower tails that the monopole correction does not cover, at
+the phases of `q`; see [the lattice sums](#what-the-lattice-sums-cover-and-what-is-left-to-realspace_cutoff).
+With them a zone-boundary phonon of BN from the primitive cell and from a doubled one agree to
+0.3 cm⁻¹.
 
 The response is **streamed**: each of the `3N` perturbations is solved, contracted into `C(q)`,
 and dropped, with the perturbations running in parallel. Resident response memory is therefore
@@ -469,21 +440,16 @@ build plus a diagonalization per k point, so the count is the cost. `cpscf_tol`,
 derivative is: charge is conserved, so `Σ_b ∂Q_b/∂u_a = 0` and every origin-dependent piece
 cancels. The check that follows from the same argument, `Σ_a Z*_a = 0`, holds to 10⁻¹⁶.
 
-`dielectric_tensor` returns the clamped-ion polarizability and `ε_∞`, from a uniform-field CPHF
-coupled to this model's own dipole operator. It is **not** a Berry-phase polarization. The
-usual worry about such a perturbation — that the position operator makes it depend on the cell
-origin — turns out not to bite here, for the same charge-conservation reason, and
-`dielectric_origin_sensitivity` measures it directly: shifting the cell by (1.7, −0.9, 2.3) Bohr
-moves `ε_∞` by 9.5 × 10⁻¹⁵ relative. What remains approximate is the clamped-ion, dipole
-character of the operator itself, which no amount of origin invariance repairs.
+`dielectric_tensor` returns the polarizability and `ε_∞` with the atoms held in place, from a
+uniform-field CPHF. The position operator between Bloch states is the derivative with respect to `k`
+plus the dipole of each atom, so `α` is the derivative of the Berry-phase polarization with respect to
+the field, and does not depend on the origin of the cell: `dielectric_origin_sensitivity` shifts the
+cell by (1.7, −0.9, 2.3) Bohr and moves `ε_∞` by 9.5 × 10⁻¹⁵ relative.
 
-Its **magnitude** is checked separately, and that turned out to matter. Origin-independence,
-symmetry and positive-definiteness all constrain `α`'s *shape*, and a value wrong by a constant
-factor satisfies every one of them — which is exactly what 0.2.0 shipped: the CPHF is solved with
-energies in eV and positions in Bohr, so the assembled `α` is in `e²·Bohr²/eV` and was returned
-labelled Bohr³, leaving `ε_∞` **27.21× too close to 1**. The check that catches it compares
-against the same molecule's *finite-field* polarizability with no cell — an independent route,
-sharing only the SCF and the dipole operator — as the box grows:
+Its **magnitude** is checked separately. Origin-independence, symmetry and positive-definiteness all
+constrain `α`'s *shape*, and a value wrong by a constant factor satisfies every one of them. The check
+compares against the same molecule's *finite-field* polarizability with no cell — an independent
+route, sharing only the SCF and the dipole operator — as the box grows:
 
 | box | periodic mean `α` | distance from the isolated molecule |
 |---|---|---|
@@ -491,39 +457,27 @@ sharing only the SCF and the dipole operator — as the box grows:
 | 9 Å | 3.3924 Bohr³ | 0.40 % |
 | 12 Å | 3.3846 Bohr³ | **0.17 %** |
 
-against 3.3789 Bohr³ isolated. On the 4.5 Å water crystal `ε_∞` is now `(1.111, 1.097, 1.005)`
-rather than `(1.004, 1.004, 1.000)`.
+against 3.3789 Bohr³ isolated. 
 
 Together those give **LO–TO splitting**, via `ForceConstants::frequencies_with_lo_to`.
 `frequencies` leaves it out and is the right function for a non-polar system. The non-analytic
 term needs the *direction* along which `q → 0` is being taken, because at exactly `q = 0` it is
 undefined — that is the physics, and it is refused rather than guessed.
 
-#### These three are three-dimensional, and 0.2.0 did not enforce it
+#### These three are three-dimensional
 
 ```text
 ε_∞ = 1 + 4πα/Ω          D_NA(q) ∝ (4π/Ω) (q·Z*_a)(q·Z*_b) / (q·ε_∞·q)
 ```
 
-Both need `Ω` to be a **volume**. `Lattice::measure` returns a *length* for a chain and an *area*
-for a slab, and 0.2.0 applied these formulas anyway — so the "127 cm⁻¹ shift and 1631 cm⁻¹ of
-direction dependence on a polar water chain" recorded in the 0.2.0 notes was an artifact of a
-dimensionally inconsistent denominator, not a physical splitting.
+Both need `Ω` to be a **volume**, and `Lattice::measure` is a *length* for a chain and an *area* for a
+slab, so `dielectric_tensor` and `frequencies_with_lo_to` refuse a cell that is not fully periodic.
 
-The physics: `4π/(Ω q·ε·q)` is the Fourier transform of the dipole–dipole interaction in three
-dimensions. In two it is `2π/(A q)`; in one the non-analytic part vanishes as `q² ln q`, so a
-genuinely 1D-periodic chain has **no** LO–TO splitting as `q → 0`. Since 0.2.1 a cell that is not
-fully periodic is refused by both `dielectric_tensor` and `frequencies_with_lo_to`.
-
-What is refused there is the **Γ-point** non-analytic correction, and below three dimensions that
-is not a gap: multiply the kernels above by the `q²` that charge conservation puts in front of
-them and the 2D term goes as `|q| → 0` and the 1D term as `q² ln(1/q) → 0`. There is nothing to
-add at Γ. At **finite** `q` the low-dimensional long-range term is summed, and has been since
-0.2.2: `LongRangeKernel::phased_pair_potential` dispatches the phased sum `Σ_T e^{iq·T}/|d+T|` to
-the 2D Parry and 1D forms as well as to 3D, which is what removed the three-dimensional-only guard
-from the DFPT response. The same fact reappears in `pbc::dielectric_function`, described under
-"Not implemented, as of 0.2.2" below: `ε_∞` is a constant only in three dimensions, and a slab or
-a chain has `ε(q) → 1`.
+That is not a gap. `4π/(Ω q·ε·q)` is the Fourier transform of the dipole–dipole interaction in three
+dimensions. Below three, the `q²` that charge conservation puts in front of the kernel takes the
+non-analytic term to zero, as `|q|` in two dimensions and as `q² ln(1/q)` in one: there is no LO–TO
+splitting at Γ to add. At **finite** `q` the low-dimensional long-range term is summed, by the phased
+Parry and one-dimensional kernels.
 
 Measured on a polar molecular crystal (one water per 4.5 Å cubic cell): the added term equals its
 closed form to 2 × 10⁻¹⁵, it raises eigenvalues by up to 3 × 10⁻³ eV/(Å²·amu) and lowers none
@@ -531,90 +485,62 @@ closed form to 2 × 10⁻¹⁵, it raises eigenvalues by up to 3 × 10⁻³ eV/(
 between two approach directions. On a homonuclear crystal, where inversion symmetry and the
 acoustic sum rule force `Z* = 0` — measured at 4 × 10⁻¹⁴ e — it is identically zero.
 
-### Ewald summation covers the monopole channel only
+### What the lattice sums cover, and what is left to `realspace_cutoff`
 
-The `1/R` **monopole** term is summed exactly by Ewald summation (`ewald: true`, the default),
-in three dimensions. Everything else — the `R⁻³` correction that the Klopman–Ohno kernel adds to
-the monopole channel, and the whole higher-multipole series from the Dewar–Sabelli–Klopman
-expansion — is still summed in real space to `realspace_cutoff`.
+The `1/R` **monopole** term is summed exactly by Ewald summation (`ewald: true`, the default): the
+three-dimensional sum for a crystal, the Parry sum for a slab, and a real-space plus Hurwitz-zeta sum
+for a chain. The `R⁻³` part that the Klopman–Ohno kernel adds to the same channel is summed as well
+(`klopman_ohno_tail`, see [below](#the-r3-tail)).
 
-That split decides what is converged:
+The other multipoles of the Dewar–Sabelli–Klopman series are summed pair by pair, over every
+translation with `|T| ≤ realspace_cutoff`. In a polar crystal that is not enough: a charge meets the
+sp dipole of its neighbours, `R⁻²` for each pair, and a sphere of translations is not centred on
+every pair. So the images beyond the cutoff are not dropped but replaced by their multipoles, and
+those are summed over the lattice too: charge with dipole, charge with quadrupole, dipole with dipole,
+in the energy, the forces, the stress and the response at any `q`. As points, at the very separation of
+each pair (`pbc/surface.rs`), so the sum does not depend on which image of an atom is listed; and for
+what their extent changes, to first order in the separation (`pbc/tail.rs`).
 
-* **A charged 3D cell now has a meaningful energy.** See [below](#charged-cells).
-* **A neutral cell barely moves**, because its monopole terms already cancelled; switching Ewald
-  on changes a neutral water cell by 3 × 10⁻³ eV.
-* **A slab and a chain get their own correction**, not the three-dimensional one. `ewald` was
-  silently inactive below three dimensions until 0.2.0 shipped the 2D **Parry** sum and the 1D
-  real-space-plus-Hurwitz-zeta sum; `LongRangeKernel::for_lattice` dispatches on the cell and each
-  form is Madelung-exact to 1e-10 and independent of the splitting parameter. A charged slab or
-  chain is still refused, but for a different reason than a missing sum: its energy is not well
-  defined without also
-  choosing a convention for the neutralizing background, which this version does not offer.
-* **The residual `R⁻³` term was logarithmically divergent in 3D.** It is small, but it did not
-  converge: on the +1 water cell it contributed about 0.10 eV per unit `ln(r_c)`. **Corrected in
-  0.2.2**; the same measurement now reads 0.000 eV per unit `ln(r_c)` to three decimals. See
-  [The `R⁻³` tail](#the-r3-tail).
+Zincblende AlP, `a` = 5.4635 Å, 3×3×3 k points:
 
-The remaining real-space series converges **slowly**, and the total energy keeps moving as the
-cutoff grows. Measured on a 1D water chain (3.2 Å spacing, 3 k-points, where Ewald does not
-apply at all):
+| `realspace_cutoff` (Bohr) | energy per cell (eV) | force that symmetry makes zero (eV/Å) |
+|---|---|---|
+| 40 (default) | −178.40859 | 4 × 10⁻⁵ |
+| 60 | −178.40862 | 8 × 10⁻⁶ |
+| 80 | −178.40862 | 2 × 10⁻⁶ |
 
-| `realspace_cutoff` (Bohr) | energy per cell (eV) |
-|---|---|
-| 40 | −348.6200173 |
-| 80 | −348.6202523 |
-| 160 | −348.6203051 |
-| 320 | −348.6203189 |
-| 640 | −348.6203225 |
+Without those sums the first row was 2 meV and 0.03 eV/Å off.
 
-That is 3 × 10⁻⁴ eV of drift from 40 to 640 Bohr, still moving at the 4 × 10⁻⁶ eV level at the
-end. For relative energies at fixed cell it largely cancels; for absolute energies, or for
-comparing different cells, **converge the cutoff explicitly**.
-
-The same effect means two different cells describing the same system agree only once both are
-converged. A 3-k-point primitive cell and its Γ 3× supercell differ by 6.8 × 10⁻⁵ eV at the
-40 Bohr default — purely because the same `|T|` bound admits different sets of physical pairs in
-the two — and by 3.4 × 10⁻⁹ eV at 320 Bohr.
+The cutoff is raised by itself where 40 Bohr is too little for the cell: by the larger of the
+extent of its contents and half its diagonal, in steps of 10 Bohr. What remains is small: 0.05 meV per
+cell between 40 and 100 Bohr for eight molecules of hydrogen fluoride in 24 × 3 × 3 Å, 0.2 meV between
+40 and 70 Bohr for eight waters in a 6.2 Å cube. The energy still steps, by some 0.02 meV, where the
+automatic cutoff does, and by a thousandth of that where an atom moves past the point at which another
+of its images is nearer; the force steps there by some 1e-4 eV/Å. For differences on that scale set the cutoff yourself.
 
 ### Charged cells
 
-A net charge per cell is supported in 3D. The electron count, the self-consistent density, the
-Mulliken charges (which sum to the formal charge to `1e-10`), the forces and **the total energy**
-are all correct and mutually consistent, under the tin-foil boundary condition that a
-neutralizing background implies.
+A net charge per cell is supported in three dimensions, under the tin-foil boundary condition that a
+neutralizing background implies. The electron count, the density, the Mulliken charges, the forces and
+the total energy are consistent with each other. Without Ewald summation the monopole lattice sum
+`Σ_T Q²/|T|` diverges. A +1 water cell in an 8 Å cube:
 
-The energy part is what Ewald summation buys. Without it the monopole lattice sum `Σ_T Q²/|T|`
-diverges, and the truncated result grows without bound with the cutoff. Measured on a +1 water
-cell in an 8 Å cube:
+| `realspace_cutoff` (Bohr) | default (eV) | `klopman_ohno_tail` off (eV) | `ewald` off (eV) |
+|---|---|---|---|
+| 40 | −338.8429 | −339.2134 | −298.309 |
+| 60 | −338.8429 | −339.2507 | −252.571 |
+| 90 | −338.8429 | −339.2929 | −137.214 |
+| 130 | −338.8429 | −339.3286 | **+72.220** |
 
-| `realspace_cutoff` (Bohr) | `ewald: true` (eV) | `ewald: false` (eV) |
-|---|---|---|
-| 20 | −339.12305 | −331.198 |
-| 40 | −339.20489 | −298.311 |
-| 90 | −339.28437 | −137.227 |
-| 130 | −339.31999 | **+72.191** |
-
-Over that 6.5× range the corrected energy moves **0.20 eV**; the uncorrected one moves
-**403 eV** and turns positive. The uncorrected number is exactly the missing background: the
-continuum estimate `π Q² r_c² / V` predicts a 408 eV rise, and the measurement is 0.988 of it.
-
-The remaining 0.20 eV is not noise, and `tests/pbc_charged.rs` identifies it rather than
-tolerating it: its increments are constant per unit `ln(r_c)` (−0.118, −0.098, −0.097 eV), which
-is the signature of the logarithmically divergent `R⁻³` part of the Klopman–Ohno kernel. Through
-0.2.1 that was the one long-range piece Ewald did not cover, and the table above is what the run
-looks like without it.
-
-**Covered since 0.2.2** by `PbcOptions::klopman_ohno_tail`, on by default — see
-[The `R⁻³` tail](#the-r3-tail). `tests/pbc_klopman_ohno_tail.rs` sweeps a 4× range of cutoff both
-ways and measures the slope rather than asserting the fix: `dE/d(ln r_c)` falls by more than a
-factor of four, and the residual steps go 5e-4 → 3e-4 → 1e-4 eV — shrinking, so what is left is a
-power law and not a logarithm. It is a residual, not zero, and the switch exists so the difference
-stays measurable.
-
-**What this means in practice.** With the tail off, absolute charged-cell energies are meaningful
-to about 0.1 eV, limited by that `R⁻³` residual rather than by a divergence; with it on, the limit
-is the sub-meV power-law remainder. Comparisons at fixed cutoff are better than either, because
-the residual is common to both sides.
+In one and two dimensions the *neutralizing background* is a convention rather than a calculation: a
+charged slab's energy depends on where the compensating sheet is placed, and the potential of a
+charged line diverges logarithmically. So the absolute energy of a charged slab or chain is not
+defined, nor are its stress and its equilibrium cell, and `relax_cell` is refused; densities, charges
+and forces are usable. The numbers returned take the line's charge to be neutralized at 1 Bohr from it
+and do not depend on how many cells are counted as one. A
+periodic SCF, divide-and-conquer included, carries a `charged_cell_warning` that says which case it
+is; so does every dictionary that Python returns for a charged cell. The ASE calculator raises it as
+a `RuntimeWarning`, and the command line prints it.
 
 #### Two consequences of the tin-foil convention
 
@@ -630,213 +556,80 @@ real-space sum silently imposes the vacuum (`ε = 1`) convention instead of tin-
 The two differ by exactly that surface term, which is why the neutral-cell energy shifts by
 3 × 10⁻³ eV when the flag is toggled.
 
-Every charged periodic result carries a `charged_cell_warning` saying so; the ASE calculator
-raises it as a `RuntimeWarning` once per calculator.
-
-The fix is a neutralizing jellium background, which needs the Ewald split. Note that in 2D and
-1D even that would not be enough: the background for a charged slab is a sheet whose pair energy
-`−2πσ²|z|` depends on where the sheet is placed, and the potential of a charged line diverges
-logarithmically. Those cases need an explicitly chosen convention, and this code does not pretend
-to have chosen one.
-
-### What implementing Ewald here actually requires (the design note)
-
-Recorded because it is not the textbook problem, and the difference is the whole difficulty.
-
-The kernel is not `1/R`. It is the Klopman–Ohno form `γ_η(R) = 1/√(R² + η²)` with
-`η = ρ_a + ρ_b` depending on the pair. Splitting it the usual way,
-
-```
-γ_η(R) = [γ_η(R) − 1/R] + 1/R
-```
-
-sends the second term to a standard Ewald sum and leaves a bracket that behaves as `−η²/2R³` at
-large `R`. **`Σ_T |T|⁻³` is logarithmically divergent in three dimensions**, so the bracket
-cannot simply be summed in real space.
-
-It is worth checking whether neutrality rescues it, because for the leading `1/R` term it does.
-It does not. Expanding `η_ab² = ρ_a² + 2ρ_aρ_b + ρ_b²` and using `Σ_a Q_a = 0`:
-
-```
-Σ_ab Q_a Q_b η_ab²  =  (Σ_a Q_a ρ_a²)(Σ_b Q_b)  +  2(Σ_a Q_a ρ_a)²  +  (Σ_a Q_a)(Σ_b Q_b ρ_b²)
-                    =  2 (Σ_a Q_a ρ_a)²
-```
-
-The first and third terms vanish for a neutral cell; the middle one does not. So a neutral NDDO
-cell carries a genuine `R⁻³` log divergence with coefficient `2(Σ_a Q_a ρ_a)²`, and a correct
-implementation needs the generalized Ewald machinery for that channel — a `G = 0` logarithmic
-term and its matching self-energy — on top of the standard `1/R` sum.
-
-For the **charged** case the missing piece is the neutralizing background, and its size is
-already measured above: the divergence tracks the continuum estimate `π Q² r_c² / V` to 1.2 %,
-so the jellium term is exactly what is absent, not something else.
-
-The higher multipole channels (`R⁻²` through `R⁻⁵`) are easier than they look — `Σ_T R⁻p`
-converges absolutely for `p > D`, so in 3D only ranks 0 and 1 need reciprocal-space treatment,
-in 2D only rank 0 and 1, and in 1D only rank 0. Reduced dimensionality is *less* work than 3D
-here, not more.
-
-Any implementation should be validated three independent ways before being believed: the result
-must be independent of the splitting parameter α; the Madelung constant of rocksalt must come out
-as 1.747565; and the neutral-cell energy must agree with the converged real-space sum this
-version already produces, which shares almost no code with an Ewald path.
-
-The `R⁻³` channel this note is about **was implemented in 0.2.2**, and not the way the note
-expected. See [The `R⁻³` tail](#the-r3-tail) below; the multipole ranks above it are still
-real-space, and the argument here about which ranks need reciprocal treatment in which
-dimensionality is unchanged.
-
-<a id="the-r3-tail"></a>
 <a id="the-r3-tail"></a>
 
 ### The `R⁻³` tail
 
-The note above concluded that fixing this needs "the generalized Ewald machinery for that channel
-— a `G = 0` logarithmic term and its matching self-energy". That is one way. What 0.2.2 does is
-cheaper and, on the measurement below, sufficient.
+The kernel is not `1/R` but the Klopman–Ohno form `γ_η(R) = 1/√(R² + η²)`, with `η = ρ_a + ρ_b`
+depending on the pair. Ewald summation takes care of `1/R` and leaves `γ_η(R) − 1/R`, which behaves
+as `−η²/2R³`. `Σ_T |T|⁻³` is logarithmically divergent in three dimensions, and neutrality does not
+rescue it: with `Σ_a Q_a = 0`, `Σ_ab Q_a Q_b η_ab² = 2(Σ_a Q_a ρ_a)²`, which is not zero.
 
 **The one thing that genuinely needs a convention is the logarithm, and only in 3D.** Everything
 else about `Σ_{|T|>r_c} [γ_η(|T|) − 1/|T|]` is an ordinary convergent sum that can simply be
 evaluated. So:
 
-1. **Sum the dropped translations explicitly**, out to three cutoffs, with the *exact*
-   `γ_η(R) − 1/R` rather than its `−η²/2R³` expansion. This is the part where a continuum
-   approximation is worst, because it is where the lattice is least like a uniform density, and it
-   is cheap: the translations beyond `r_c` and within `3 r_c` number a few thousand, and the sum
-   depends on the pair only through `η_ab = ρ_a + ρ_b`, so it is evaluated per *element pair*, not
-   per atom pair.
+1. **Sum the dropped images explicitly**, out to three cutoffs from the pair and not from the cell,
+   with the *exact* `γ_η(R) − 1/R` rather than its `−η²/2R³` expansion. This is the part where a
+   continuum approximation is worst, because it is where the lattice is least like a uniform density.
 2. **Hand over to a continuum remainder** past that, with a quintic taper so the energy, the force
-   and the stress stay differentiable across the handover. A sharp handover makes the energy jump
-   by `γ_η(R) − 1/R ≈ 1.6e-4` eV whenever a translation crosses it under strain, which is five
-   orders above the stress tolerance.
+   and the stress stay differentiable across the handover. The taper starts at a third of the
+   distance, so that the remainder sees no shell of the lattice.
 3. **The remainder's integrand is per-dimensionality**: `4πr²/V` for a crystal, `2πr/A` for a slab,
    `2/L` for a chain. Only the crystal's is logarithmically divergent — `Σ_T |T|⁻³` *converges* in
-   one and two dimensions — and only there does a reference length appear. It is
-   `KLOPMAN_OHNO_REFERENCE = 1 Bohr`, the same treatment the charged chain's line charge gets, and
-   `ln r₀ = 0` makes this particular choice add nothing of its own.
+   one and two dimensions — and only there does a reference length appear, 1 Bohr, as
+   for the line of charge of a charged chain.
 
-Applying the 3D form in every dimensionality was the first draft's bug, and it moved a charged
-chain's energy by 3e-2 eV. It is the same dimensionality error `docs/scope.md` records for `ε_∞`
-and LO–TO, made a second time.
-
-**Measured**, on the +1 water cell over a 6.5× range of cutoff (20 → 130 Bohr):
+**Measured**, on the +1 water cell from 40 to 130 Bohr:
 
 | | residual per unit `ln r_c` (eV) | energy spread (eV) |
 |---|---|---|
-| no Ewald | — | 403.4 |
-| Ewald, no tail | −0.118, −0.098, −0.097 — constant, i.e. the logarithm | 0.197 |
-| Ewald + tail | 0.000, −0.000, −0.000 | 6e-5 |
+| no Ewald | — | 370.5 |
+| Ewald, no tail | −0.092, −0.104, −0.097 — constant, i.e. the logarithm | 0.115 |
+| Ewald + tail | 0.000, −0.000, −0.000 | 3e-6 |
 
 Three numbers rather than one, because a *constant* increment per unit `ln r_c` is what identifies
 the residual as the logarithm rather than as something else; asserting a small number would not
 distinguish the two.
 
-The tail is a per-pair constant, so it has no gradient at the order it is kept to — measured, it
-moves the forces by 0.08 % of their scale, which is the converged density shifting under the Fock
-diagonal it adds, not a stray gradient term. Its **strain** derivative is a separate term from the
-pair virial for the same reason, and with it the stress matches a strain finite difference to
-6.9e-9 eV/Bohr³.
+The tail depends on the vector between the two atoms, so it has a gradient, a second derivative and a
+strain derivative, and all three are used.
 
-It is carried through the **response** as well, with the same constant at every `q`. That is not an
-approximation of convenience: the cutoff-dependent part of the tail is `−(4π/V) ln r_c`, which does
-not depend on `q`, so one constant removes the truncation dependence at every `q`. Leaving it out
-of the response while the ground state carried it made `D(q = 0)` disagree with the `q = 0`
-Hessian by 4.6e-4 eV/Bohr² — the response of a Hamiltonian the SCF had not converged. What is *not*
-captured is the residual `−(4π/V) ln(q r₀)`, a weak non-analyticity at `q → 0`, weaker than the
-monopole's own `4π/(V q²)` which is the LO–TO discontinuity and is treated exactly.
+In the **response** at a finite `q` the images carry their phases and the sum converges by itself, so
+there the continuum remainder is left out, together with its reference length: it belongs to `q = 0`
+and to those `q` that a reciprocal lattice vector makes equal to it. Between the two the response
+varies as `(4π/V) η² ln q`, which is weak beside the `4π/(V q²)` of the monopoles, the LO–TO
+splitting.
 
-**Where it is least good.** The continuum remainder assumes the lattice beyond `3 r_c` is a uniform
-density. When `r_c` does not span several lattice repeats — a small molecule in a large box, where
-the cutoff can be *smaller* than one repeat — that assumption covers a handful of discrete shells
-and the remainder is crude. The explicit sum in step 1 is what makes this a bounded error rather
-than a wrong one, but a dilute cell is where this correction is least trustworthy, and the honest
-statement is that it is a continuum estimate there rather than a lattice sum.
+### What is not implemented
 
-### Not implemented, as of 0.2.3
+- **A metal's response.** Smearing converges a ground state; the coupled-perturbed equations above it
+  carry no `∂f/∂ε` term, so every response property is defined only for a gapped system, and refused
+  otherwise. See [Fractional occupations](#fractional-occupations-are-refused-not-approximated).
+- **An unrestricted Berry phase**, and the finite field along a periodic direction built on it. Both
+  are three-dimensional and closed-shell. The `q = 0` Hessian, the Born charges, DFPT and the
+  polarizability do have open-shell versions.
+- **A neutralizing background for a charged slab or chain**, as above.
+- **LO–TO splitting at Γ below three dimensions**, because there is none: the long-range kernel
+  diverges in every dimensionality, but its contribution to `D(q)` carries `q²` from charge
+  conservation, and only the three-dimensional one stays finite.
+- **A dielectric constant below three dimensions without a chosen extent.** `ε(q) → 1` at long
+  wavelength for a sheet or a wire. `polarizability` and `dielectric_function` need no choice;
+  `dielectric_tensor_with_extent` takes the thickness or cross-section as a required argument.
+- **SAM1**, which needs a different integral engine. AM1 and RM1 are available.
 
-This list was stale through 0.2.0 — it still named Ewald summation, the periodic Hessian, phonons,
-DFPT and periodic divide-and-conquer as missing, all of which 0.2.0 shipped. Struck-through
-entries are ones later releases closed, kept so the list reads as a record rather than a boast.
-What is genuinely absent:
+### Polarization and finite fields along a periodic direction
 
-- ~~**The `R⁻³` Klopman–Ohno tail under Ewald.**~~ **Done in 0.2.2** — see
-  [The `R⁻³` tail](#the-r3-tail) below. It is not the generalized Ewald sum this entry
-  anticipated: the translations the pair list dropped are summed *explicitly* out to three cutoffs,
-  and only the far remainder is continuum, which is where the one logarithm lives and where the
-  reference length cuts it. What remains unfixed is the accuracy of that remainder when the cutoff
-  does not span several lattice repeats — a dilute cell, where the near shells the explicit sum
-  covers are few and the continuum is approximating a handful of discrete neighbours.
-- ~~**`ε_∞` in 1D and 2D — the *thickness-assigning conversion* only.**~~ ✅ since 0.2.2,
-  `pbc::dielectric_tensor_with_extent`. `ε_∞ = 1 + 4πα/Ω` needs `Ω` to be a volume, and turning a
-  slab's `α/A` (a **length**) into a dimensionless constant needs a thickness: a choice about the
-  material, not something a supercell fixes. So it is a **required argument** rather than a
-  default, the way `chain_radius` and `AxisConvention` are — and see
-  [The conversion is a depolarization problem](#the-conversion-is-a-depolarization-problem) below
-  for why it is not a division.
+`polarization` is the King-Smith–Vanderbilt Berry phase, with the on-site `s`–`p` moment in the links.
+It is defined modulo the quantum `e a_α/Ω`, so only the difference between two states on one branch
+means anything; `polarization_difference` takes it. It needs a filled manifold at every k point of a
+regular mesh, and refuses a mesh on which neighbouring links are singular. The polarization of a
+charged cell depends on the origin and carries a warning.
 
-  Everything either side of it was available first. The **polarizability `α`** in every
-  dimensionality is `pbc::polarizability`, and the **dielectric function** is
-  `pbc::dielectric_function`, which is `ε(q)` in every dimensionality:
-
-  ```text
-  ε(q) = 1 − v_d(q) χ⁰(q),      χ⁰(q) → −q² (q̂·α·q̂) / measure
-  ```
-
-  with `v_d` the bare Coulomb kernel — `4π/q²`, `2π/|q|`, `2K₀(|q|ρ)`. In three dimensions the `q²`
-  cancels and what is left is the constant `ε_∞`; below three it does not, and `ε(q) → 1` at long
-  wavelength. **A sheet or a wire has no long-wavelength dielectric constant** — it does not screen
-  a field whose wavelength exceeds its own extent — and that is the same fact as the LO–TO entry
-  below, not a second limitation. Measured: a slab's `ε(q) − 1` fits an exponent of 1.000, a
-  chain's climbs 1.64 → 1.71 toward the 2 that `q²K₀` gives up to its logarithm, and in 3D `ε(q)`
-  reproduces `dielectric_tensor`'s constant at every `q` to 1e-9.
-
-  The two-dimensional form is **thickness-free**, which is what makes `2π χ₂D` — the
-  Rytova–Keldysh screening length — an intrinsic property of the layer. A chain needs a transverse
-  radius for its logarithm and is required to supply one.
-- ~~**LO–TO in 1D and 2D.**~~ ✅ nothing to add, and measured. The long-range kernel diverges in
-  every dimensionality, but the contribution to `D(q)` carries `q²` from charge conservation, so
-  only 3D keeps a finite direction-dependent limit and is discontinuous at Γ — which *is* the
-  splitting. `|D(q) − D(0)|` at `q = 0.02, 0.01, 0.005` gives 3.6e-3 → 1.8e-3 → 9.0e-4 for a
-  chain, 4.6e-3 → 2.2e-3 → 1.1e-3 for a slab, and 1.071e-1 → 1.074e-1 → 1.075e-1 for a crystal.
-  The low-dimensional cases reach Γ; the crystal does not. So there is no splitting to add below
-  three dimensions, and the non-analytic *approach*, which is real, the DFPT path carries exactly.
-- ~~**The long-range monopole term in the DFPT response on a chain or a slab.**~~ ✅ since 0.2.2.
-  It landed in 0.2.1 for 3D cells; what was three-dimensional was the *phased* kernel, not
-  `LongRangeMonopole`, and `LongRangeKernel::phased_pair_potential` now dispatches to the 2D Parry
-  and 1D forms as well. `LongRange::Require` errors only on a cell with no periodic direction at
-  all, where the statement is true by definition.
-- ~~**Berry-phase polarization.**~~ ✅ since 0.2.2 — `pbc::polarization`, the King-Smith–Vanderbilt
-  discretized phase. `ε_∞` remains a clamped-ion *dipole response*, which is a different quantity
-  and still what `dielectric_tensor` reports; the Berry phase is what makes the finite field and
-  the polarization quantum available. Three-dimensional and restricted, per the two entries above.
-- ~~**A finite field *along* a periodic direction.**~~ ✅ since 0.2.2, `pbc::run_finite_field` —
-  the Berry-phase electric enthalpy `E − Ω 𝓔·P`, not a modified `F·R`. A field **orthogonal** to
-  every lattice vector needs none of that machinery and is `PbcOptions::electric_field`, also new
-  in 0.2.2; through 0.2.1 both cases were refused together.
-- ~~**The on-site `s`–`p` moment in the Berry phase.**~~ ✅ since 0.2.2. The link operator was a
-  diagonal `e^{−ib·τ_μ}` and is now the exact same-atom block, `e^{−ib·τ_a} exp(−i b·D^a)`, whose
-  generator is the same `dd` the CPHF dipole operator uses. Born charges against the CPHF went
-  0.207 → **1.2e-3 e** at matched k-sampling, the finite-field `α` on a water crystal 12 % →
-  **0.05 %**, and a planar cell's out-of-plane `α` — which is *entirely* that moment — from exactly
-  zero to 0.25527 against the CPHF's 0.25564.
-- ~~**Unrestricted (open-shell) k-point response.**~~ ✅ since 0.2.2 for the `q = 0` Hessian, the
-  Born charges, **DFPT at finite `q`**, and `ε_∞`/the polarizability. Still restricted: the Berry
-  phase and the finite field built on it.
-- ~~**Open-shell analytic stress**~~ ✅ since 0.2.2 — the spin-resolved pair virial.
-- ~~**Phonon eigenvectors.**~~ ✅ since 0.2.3 — `eigenvectors=True`, `ForceConstants::modes`. Both
-  routes, both conventions (`polarization` and `displacements`); see
-  [Which phonon route to use](#which-phonon-route-to-use-and-why-it-matters).
-- **A metal** — and since 0.2.3 the response says so instead of answering. Smearing converges a
-  *ground state* on a coarse mesh, and that is all it does: the coupled-perturbed equations above
-  it carry no `∂f/∂ε` term, so the Fermi surface cannot respond to the perturbation and every
-  response property — the Hessian, `Z*`, `ε_∞`, DFPT — is defined only for a gapped system. See
-  [Fractional occupations](#fractional-occupations-are-refused-not-approximated) below for what
-  is refused, what is not, and the measurements.
-- **The layered rocksalt, and AlP through the supercell route**, do not reach a converged SCF at
-  any setting tried, including the full fallback pipeline. The structures were verified before the
-  runs — coordination checked per site — so this is the model or the solver, not a mis-built cell.
-  Recorded rather than worked around.
-- **SAM1.** A different integral engine, not a reparameterization; AM1 and RM1 are available.
+`finite_field` minimizes the electric enthalpy `E − Ω 𝓔·P`, with at least three k points along any
+direction the field has a component in. A field too strong for the gap over the length of the string
+has no solution, and that is an error. A field **orthogonal** to every lattice vector needs none of
+this: it is `electric_field` on `pbc_point`.
 
 ### The conversion is a depolarization problem
 
@@ -906,8 +699,9 @@ Both are returned alongside `ε` by the Python and ASE entry points, as `sheet_s
 
 The **measure** is a volume in 3D, an **area** in 2D and a **length** in 1D, because a
 non-periodic direction has no extent to divide by. So the units are eV/Å³, eV/Å² and eV/Å
-respectively. Only the 3D case is an ASE stress in the usual sense; do not hand a slab's or a
-chain's Voigt vector to a variable-cell driver, which assumes 3D.
+respectively. That is what the Rust and native Python layers return. The ASE calculator's `stress`
+is always per **volume of the ASE cell**, vacuum included, which is what ASE's cell filters expect,
+and `results["stress_per_measure"]` holds the other.
 
 Stress components touching a non-periodic axis are **exactly zero** (`0.0`, not small).
 
@@ -915,8 +709,8 @@ Verified against a strain finite difference to 5 × 10⁻⁹ eV/Bohr³ in Rust a
 boundary in ASE's own Voigt order and units, to 3 × 10⁻⁸ eV/Å³ on all six components.
 
 ```python
-atoms.get_stress()              # Voigt: [xx, yy, zz, yz, xz, xy]
-atoms.get_stress(voigt=False)   # full 3x3
+crystal.get_stress()              # Voigt: [xx, yy, zz, yz, xz, xy]
+crystal.get_stress(voigt=False)   # full 3x3
 ```
 
 A molecular structure raises `PropertyNotImplementedError` rather than returning zeros — a
@@ -930,10 +724,14 @@ on nothing.
 NDDO *assumes* an orthonormal AO basis. Under a periodic cell that assumption says an AO is
 orthogonal to its own image one cell away, which is not defensible in a small cell.
 
-Every periodic result reports `max_image_overlap` — the largest `|S_μν(T)|` over non-zero
-translations. This is the size of the model's own error, and it is cheap. Above roughly **0.4**
-the cell is too small for the method to mean anything. For reference: bulk Si in its 2-atom
-primitive cell gives 0.221; a water molecule in an 8 Å cube gives 0.067.
+Every periodic result reports `max_image_overlap`: the largest overlap of an orbital of any atom with
+one of the atom's own images, over all directions of the orbitals. A molecule that is meant to be
+alone in its box should give nothing: water gives 0.014 in a cube of 3.4 Å, 0.001 at 5 Å and less than
+10⁻⁴ at 8 Å. A crystal in its primitive cell gives what its second neighbours overlap, 0.2 for
+silicon, and an atom bonded to its own image, as in a chain of one atom per cell, more than that. That
+is not wrong in itself. It says how much the cell relies on NDDO between atoms that are not bonded in
+the molecules it was fitted to. Bonds between different atoms across the edge of the cell do not
+count.
 
 ---
 
@@ -959,25 +757,35 @@ Use a timestep suited to the stiffest mode: unconstrained O–H stretches have a
 **Tighten `e_tol`/`p_tol` before differentiating the energy numerically.** The defaults suit
 dynamics, where the geometry moves every step and the convergence error is common to consecutive
 steps. Two geometries `1e-4` apart converge along different paths, and the error does not cancel
-between them — an apparently large stress "error" is usually this.
+between them — an apparently large stress "error" is usually this. The other usual cause is
+an exchange cutoff that follows the strain; see [the exchange](#the-exchange-and-the-mesh).
 
 ---
 
 ## Options reference
 
+The names are those of `PbcOptions`. The Python functions take the common ones as arguments and the rest
+as further keyword arguments under the same names; `kmesh` is `kpts` there. The ASE calculator calls
+`smearing_ev` `smearing`.
+
 | Option | Default | Meaning |
 |---|---|---|
-| `kpts` | `(1,1,1)` | Monkhorst–Pack mesh; non-periodic axes collapse to 1 |
-| `smearing` | `0.0` eV | Fermi–Dirac width kT. Needed for a metal |
+| `kmesh` | Γ | Monkhorst–Pack mesh; non-periodic axes collapse to 1 |
+| `smearing_ev` | `0.05` in Rust, `0.0` in Python and ASE | Fermi–Dirac width kT (eV). A metal needs it |
 | `realspace_cutoff` | `40.0` Bohr | Largest lattice translation `\|T\|` included |
-| `exchange_cutoff` | `20.0` Bohr | Distance over which two-centre exchange is tapered off |
+| `exchange_cutoff` | `20.0` Bohr | Where two-centre exchange is tapered off, if the mesh reaches that far |
+| `limit_exchange_to_mesh` | `true` | Never sum the exchange past half the repeat of the sampled density |
+| `ewald`, `klopman_ohno_tail` | `true` | The long-range sums of the monopole channel |
 | `charge` | `0.0` | Charge **per cell**; see [Charged cells](#charged-cells) |
 | `multiplicity` | `1` | Fixes the α/β electron counts |
+| `unrestricted` | `false` | Force the unrestricted path for a closed shell |
+| `allow_odd_electrons` | `false` | Accept an odd electron count per cell with multiplicity 1, as a half-filled band |
 | `e_tol`, `p_tol` | `1e-8`, `1e-7` | SCF thresholds; tighten for finite differences |
-| `max_scf` | `300` | Not converging raises, rather than returning a bad result |
-| `mixing` | `0.3` | Linear mixing of the real-space density |
-| `diis_history` | `8` | Pulay depth; `0` restores plain linear mixing |
-| `adaptive` | `true` | The fallback pipeline above. `false` restores the 0.2.2 behaviour: SAD, Pulay, iteration limit |
-| `kerker_kappa` | `0.0` | Kerker from the first iteration, eV⁻¹. `0.0` leaves it to `adaptive` to engage on demand; set it for a system already known to slosh |
-| `cphf_max_iter`, `cphf_tol` | `200`, `1e-8` | The **response** solve's limits, separate from `max_scf` because it is a different fixed point |
-| `electric_field` | `None` | Orthogonal to every lattice vector; reaches `pbc_optimize` since 0.2.3 |
+| `max_scf` | `300` | Iteration limit |
+| `adaptive` | `true` | Direct minimization or optimal damping when DIIS stalls |
+| `check_stability` | `true` | Look for a lower state next to the converged one |
+| `diis_history` | `8` | DIIS depth; below 2 is plain linear mixing |
+| `mixing` | `0.3` | The fraction taken at each pass of plain linear mixing only |
+| `cphf_max_iter`, `cphf_tol` | `200`, `1e-8` | The **response** solve's limits |
+| `require_integer_occupations` | `true` | Refuse a response on fractional occupations |
+| `electric_field` | `None` | Orthogonal to every lattice vector |

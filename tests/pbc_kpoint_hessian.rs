@@ -19,7 +19,7 @@ use am1_rs::math::Vec3;
 use am1_rs::pbc::{pbc_energy_and_gradient, pbc_hessian, KMesh, PbcOptions};
 use am1_rs::{Am1Parameters, Atom, Molecule};
 
-const ANG: f64 = 1.0 / 0.529167;
+const ANG: f64 = am1_rs::constants::ANGSTROM_TO_BOHR;
 
 /// A hydrogen chain: two atoms per cell so there is a real optical mode, and a clean gap.
 fn h2_chain(bond_ang: f64, spacing_ang: f64) -> Molecule {
